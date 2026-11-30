@@ -4,7 +4,8 @@ import { Component, Ref, Watch } from "vue-property-decorator";
 import { EditPassDialog } from "./edit_pass";
 import s from './nav.module.less';
 import { Config } from '@/common/Config';
-import { Menu } from 'element-ui';
+import { gatewayDocsUrl, gatewayState, isGatewayMode } from '@/common/gateway';
+import { GatewayManageDialog } from '@/pages/gateway/gateway_connect';
 
 @Component
 export default class Nav extends Vue {
@@ -108,6 +109,25 @@ export default class Nav extends Vue {
         }
     }
 
+    private async openGatewayManager() {
+        await this.$dialog(GatewayManageDialog).show();
+    }
+
+    private get apiDocHref(): string {
+        return isGatewayMode() ? (gatewayDocsUrl() || "#") : `http://${Config.host}/api`;
+    }
+
+    private get gatewayEnabled(): boolean {
+        return isGatewayMode();
+    }
+
+    private get gatewayLabel(): string {
+        const count = gatewayState.connections.length;
+        if (count === 0) return "未接入网关";
+        if (count === 1) return gatewayState.connections[0].address;
+        return `${count} 台网关设备`;
+    }
+
     protected render() {
         return (
             <div class={s.header}>
@@ -122,7 +142,7 @@ export default class Nav extends Vue {
                                 <span>{this.$t(menu.label)}</span>
                             </router-link>
                         ))}
-                        <a href={`http://${Config.host}/api`} onMouseenter={this.onMouseenter} target="_blank" onMouseleave={this.onMouseleave} draggable={false} class={s.menu} >
+                        <a href={this.apiDocHref} onMouseenter={this.onMouseenter} target="_blank" onMouseleave={this.onMouseleave} draggable={false} class={s.menu} >
                             <i class={`iconfont icon-shiyongwendang`} />
                             <span>{this.$t("nav.apiDoc")}</span>
                         </a>
@@ -135,6 +155,18 @@ export default class Nav extends Vue {
                             <span>{this.$t("nav.shop")}</span>
                         </a>
                     </div>
+                    {this.gatewayEnabled && (
+                        <el-button
+                            size="mini"
+                            type="primary"
+                            plain
+                            icon="el-icon-key"
+                            style={{ marginRight: "12px" }}
+                            onClick={() => this.openGatewayManager()}
+                        >
+                            {this.gatewayLabel}
+                        </el-button>
+                    )}
                     <el-dropdown onCommand={this.selectLang}>
                         <div class={s.tools}>
                             <i class="iconfont icon-fanyi-01" style={{ fontSize: "25px" }} />

@@ -25,7 +25,7 @@ export class S5setDialog extends CommonDialog<DeviceInfo[], boolean> {
         this.title = `${this.$t("s5set.title")} ${vmInfo}`;
         this.width = "750px";
 
-        deviceApi.queryS5Macvlan(data.first.android_sdk).then(obj => {
+        deviceApi.queryS5(data.first.hostIp, data.first.name, data.first.android_sdk).then(obj => {
             obj.isOpenProxy = obj.engine! > 0;
             //if (!obj.isOpenProxy) obj.protocol_type = 1;
             const defaults: S5setParam = {
@@ -46,9 +46,9 @@ export class S5setDialog extends CommonDialog<DeviceInfo[], boolean> {
         this.data.forEach(async e => {
             if (e.state) {
                 if (this.item.isOpenProxy) {
-                    tasks.push(deviceApi.s5setMacvlan(e.android_sdk, this.item));
+                    tasks.push(deviceApi.s5set(e.hostIp, e.name, this.item, e.android_sdk));
                 } else {
-                    tasks.push(deviceApi.closeS5Macvlan(e.android_sdk));
+                    tasks.push(deviceApi.closeS5(e.hostIp, e.name, e.android_sdk));
                 }
             }
         });

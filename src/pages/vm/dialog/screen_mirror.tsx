@@ -37,7 +37,7 @@ export class ScreenMirrorDialog extends CommonDialog<DeviceInfo, void> {
     /** 获取投屏 deviceId */
     @ErrorProxy({ loading: i18n.t("loading") })
     private async loadDeviceId() {
-        this.deviceId = await deviceApi.screenMirrorId(this.deviceInfo.android_sdk, 0);
+        this.deviceId = await deviceApi.screenMirrorId(this.deviceInfo.hostIp, this.deviceInfo.name, 0, this.deviceInfo.android_sdk);
         if (this.deviceId) {
             await this.copyToClipboard(this.deviceId);
         }
@@ -47,7 +47,7 @@ export class ScreenMirrorDialog extends CommonDialog<DeviceInfo, void> {
     @ErrorProxy({ loading: i18n.t("loading"), success: i18n.t("screenMirror.regenerateSuccess") })
     private async regenerateDeviceId() {
         this.deviceId = i18n.t("loading").toString();
-        this.deviceId = await deviceApi.screenMirrorId(this.deviceInfo.android_sdk, 1);
+        this.deviceId = await deviceApi.screenMirrorId(this.deviceInfo.hostIp, this.deviceInfo.name, 1, this.deviceInfo.android_sdk);
     }
 
     protected override renderFooter() {
@@ -57,8 +57,10 @@ export class ScreenMirrorDialog extends CommonDialog<DeviceInfo, void> {
     @ErrorProxy({ loading: i18n.t("loading"), success: i18n.t("screenMirror.runSuccess") })
     private async startCast() {
         const newDeviceId = await deviceApi.screenMirrorRun(
-            this.deviceInfo.android_sdk,
-            0
+            this.deviceInfo.hostIp,
+            this.deviceInfo.name,
+            0,
+            this.deviceInfo.android_sdk
         );
 
         this.isRunning = true;
@@ -72,7 +74,7 @@ export class ScreenMirrorDialog extends CommonDialog<DeviceInfo, void> {
 
     @ErrorProxy({ loading: i18n.t("loading"), success: i18n.t("success") })
     private async stopCast() {
-        await deviceApi.screenMirrorRun(this.deviceInfo.android_sdk, 1);
+        await deviceApi.screenMirrorRun(this.deviceInfo.hostIp, this.deviceInfo.name, 1, this.deviceInfo.android_sdk);
         this.isRunning = false;
     }
 

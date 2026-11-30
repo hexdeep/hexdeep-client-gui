@@ -1,6 +1,7 @@
 import { deviceApi, VipImageRestrictedError } from '@/api/device_api';
 import { DeviceInfo, HostInfo, ImageInfo, MyConfig, MyTreeNode, TreeConfig } from '@/api/device_define';
-import { filterWithConfig, getPrefixName, getSuffixName, makeVmApiUrl, sleep, sortDevicesByHostIp } from '@/common/common';
+import { filterWithConfig, getPrefixName, getSuffixName, sleep, sortDevicesByHostIp } from '@/common/common';
+import { gatewayDocsUrl, isGatewayMode } from '@/common/gateway';
 import { i18n } from '@/i18n/i18n';
 import { ModelSelectotDialog } from '@/lib/component/model_selector';
 import { Column, Row } from '@/lib/container';
@@ -216,7 +217,7 @@ export class DeviceList extends tsx.Component<IProps, IEvents> {
             }
 
             try {
-                deviceApi.getContainerGitCommitIdMacvlan(device.android_sdk).then((gitCommitId: string) => {
+                deviceApi.getContainerGitCommitId(device.hostIp, device.name, device.android_sdk).then((gitCommitId: string) => {
                     this.gitCommitIdByKey.set(device.key!, gitCommitId);
                     this.$set(device, 'git_commit_id', gitCommitId);
                 });
@@ -707,7 +708,8 @@ export class DeviceList extends tsx.Component<IProps, IEvents> {
         await this.$dialog(FilelistDialog).show(data);
     }
     private apiDoc(data: DeviceInfo) {
-        window.open(`http://${data.hostIp}/api`);
+        const docsUrl = isGatewayMode() ? gatewayDocsUrl(data.hostIp) : `http://${data.hostIp}/api`;
+        if (docsUrl) window.open(docsUrl, "_blank");
     }
     private async changeModel(data: DeviceInfo) {
         var dialog = this.$dialog(ModelSelectotDialog);
@@ -741,9 +743,8 @@ export class DeviceList extends tsx.Component<IProps, IEvents> {
 
     @ErrorProxy({ confirm: t("confirm.backupTitle"), success: i18n.t("success"), loading: i18n.t("loading") })
     private async backupVm(data: DeviceInfo) {
-        let url = await deviceApi.exportDocker(data.hostIp, data.name);
-        let link = makeVmApiUrl("host/download", data.hostIp) + `?path=${url}`;
-        location.href = link;
+        const url = await deviceApi.exportDocker(data.hostIp, data.name);
+        await deviceApi.downloadHostFile(data.hostIp, url);
     }
 
     private async cloneVm(data: DeviceInfo) {
@@ -787,6 +788,11 @@ export class DeviceList extends tsx.Component<IProps, IEvents> {
             this.$message.error(this.$t("containerNotRunning").toString());
             return;
         }
+        if (isGatewayMode()) {
+            const docsUrl = gatewayDocsUrl(data.hostIp);
+            if (docsUrl) window.open(docsUrl, "_blank");
+            return;
+        }
         window.open("http://" + data.android_sdk, "_blank");
     }
 
@@ -797,13 +803,7 @@ export class DeviceList extends tsx.Component<IProps, IEvents> {
 
     @ErrorProxy({ success: i18n.t("upload.success") })
     protected async upload(data: DeviceInfo, file: File) {
-        console.log("upload into");
-        if (!data.macvlan) {
-            await deviceApi.upload(data.hostIp, data.name, `/sdcard/${file.name}`, file);
-        } else {
-            console.log("upload into1");
-            await deviceApi.uploadMacvlan(data.android_sdk, `/sdcard/${file.name}`, file);
-        }
+        await deviceApi.upload(data.hostIp, data.name, `/sdcard/${file.name}`, file, data.macvlan, data.android_sdk);
     }
 
     private renderAction(row: DeviceInfo, hasBtn: boolean = true) {

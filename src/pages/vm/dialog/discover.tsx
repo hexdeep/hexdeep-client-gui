@@ -3,6 +3,7 @@ import { DiscoverInfo } from "@/api/device_define";
 import { VNode } from "vue";
 import { deviceApi } from "@/api/device_api";
 import { Config } from "@/common/Config";
+import { getPrimaryGateway, isGatewayMode } from "@/common/gateway";
 import { i18n } from "@/i18n/i18n";
 
 @Dialog
@@ -18,7 +19,7 @@ export class DiscoverDialog extends CommonDialog<string, boolean> {
     private targetHost: string = "";
 
     public override show(host?: string) {
-        this.targetHost = host || Config.host;
+        this.targetHost = host || (isGatewayMode() ? getPrimaryGateway()?.address || "" : Config.host);
         this.title = i18n.t("discover.title").toString() + " " + this.targetHost;
         return super.show(this.targetHost);
     }

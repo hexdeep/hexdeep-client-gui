@@ -2,6 +2,7 @@ import { deviceApi } from "@/api/device_api";
 import { HostInfo } from "@/api/device_define";
 import { feedbackApi } from "@/api/feedback_api";
 import { Config } from "@/common/Config";
+import { getPrimaryGateway, isGatewayMode } from "@/common/gateway";
 import { i18n } from "@/i18n/i18n";
 import { CommonDialog, Dialog } from "@/lib/dialog/dialog";
 import { ErrorProxy } from "@/lib/error_handle";
@@ -52,8 +53,8 @@ export class FeedbackDialog extends CommonDialog<void, void> {
                     this.$set(h, 'remark', remark);
                 }).catch(() => { });
             });
-            // 默认勾选当前前端直连的主机（即 super_sdk 所在机器），减少最常见场景下的手动选择
-            const current = this.hosts.find(h => h.address === Config.host);
+            const primaryAddr = isGatewayMode() ? getPrimaryGateway()?.address : Config.host;
+            const current = (primaryAddr ? this.hosts.find(h => h.address === primaryAddr) : undefined) || this.hosts[0];
             if (current && this.selectedMachines.length === 0) {
                 this.selectedMachines = [current.address];
             }

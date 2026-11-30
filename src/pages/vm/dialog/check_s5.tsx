@@ -28,13 +28,7 @@ export class CheckS5Dialog extends CommonDialog<CheckS5FormData> {
         validatForm: "formRef"
     })
     protected override async onConfirm() {
-        let result = "";
-        if (!this.data.android_sdk) {
-            result = await deviceApi.checkS5(this.data.hostIp, this.data.s5Param, this.formData.check_url);
-        } else {
-            result = await deviceApi.checkS5Macvlan(this.data.android_sdk, this.data.s5Param, this.formData.check_url);
-        }
-
+        const result = await deviceApi.checkS5(this.data.hostIp, this.data.s5Param, this.formData.check_url, this.data.android_sdk);
         if (result === "ok") {
             this.close();
         } else {

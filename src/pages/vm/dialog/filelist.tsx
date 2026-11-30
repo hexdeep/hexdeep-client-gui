@@ -1,6 +1,6 @@
 import { deviceApi } from '@/api/device_api';
 import { DeviceInfo, FilelistInfo, } from '@/api/device_define';
-import { makeMacvlanVmApiUrl, makeVmApiUrl, Tools, getSuffixName } from '@/common/common';
+import { Tools, getSuffixName } from '@/common/common';
 import { i18n } from '@/i18n/i18n';
 import { Column, Row } from "@/lib/container";
 import { Dialog, DrawerDialog } from "@/lib/dialog/dialog";
@@ -34,7 +34,7 @@ export class FilelistDialog extends DrawerDialog<DeviceInfo, void> {
         }, 500);
         try {
             this.files = [];
-            const files = await deviceApi.getFilelistMacvlan(this.deviceInfo.android_sdk, this.currentDir);
+            const files = await deviceApi.getFilelist(this.deviceInfo.hostIp, this.deviceInfo.name, this.currentDir, this.deviceInfo.android_sdk);
 
             // 确保files是数组再调用sort方法
             if (files && Array.isArray(files)) {
@@ -96,15 +96,12 @@ export class FilelistDialog extends DrawerDialog<DeviceInfo, void> {
         this.currentDir = dir;
     }
 
-    private downloadFile(path: string) {
-        const url = makeMacvlanVmApiUrl("and_api/down_file", this.deviceInfo.android_sdk) + `?path=${path}`;
-        const filename = path.substring(path.lastIndexOf("/") + 1) || path;
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
+    private async downloadFile(path: string) {
+        try {
+            await deviceApi.downloadContainerFile(this.deviceInfo.hostIp, this.deviceInfo.name, path, this.deviceInfo.android_sdk);
+        } catch (error) {
+            this.$message.error(`${error}`);
+        }
     }
 
     private startEditPath() {
@@ -128,7 +125,7 @@ export class FilelistDialog extends DrawerDialog<DeviceInfo, void> {
         this.isEditingPath = false;
 
         try {
-            const files = await deviceApi.getFilelistMacvlan(this.deviceInfo.android_sdk, path);
+            const files = await deviceApi.getFilelist(this.deviceInfo.hostIp, this.deviceInfo.name, path, this.deviceInfo.android_sdk);
             if (files && Array.isArray(files)) {
                 this.goto(path);
                 return;
@@ -186,10 +183,20 @@ export class FilelistDialog extends DrawerDialog<DeviceInfo, void> {
     }
 
     private renderActionSlot({ row }: { row: FilelistInfo; }) {
-        const url = makeMacvlanVmApiUrl("and_api/down_file", this.data.android_sdk) + `?path=${row.file}`;
         return (
             <Row>
-                {!row.flag && <a href={url} class={"link"} download={row.name}>{this.$t("upload.download")}</a>}
+                {!row.flag && (
+                    <a
+                        href="javascript:void(0)"
+                        class={"link"}
+                        onClick={(e: Event) => {
+                            e.preventDefault();
+                            this.downloadFile(row.file);
+                        }}
+                    >
+                        {this.$t("upload.download")}
+                    </a>
+                )}
             </Row>
         );
     }
@@ -201,12 +208,7 @@ export class FilelistDialog extends DrawerDialog<DeviceInfo, void> {
 
     @ErrorProxy({ success: i18n.t("upload.success"), loading: i18n.t("loading") })
     private async upload(file: File) {
-        if (!this.data.macvlan) {
-            await deviceApi.upload(this.data.hostIp, this.data.name, `${this.currentDir}/${file.name}`, file);
-        } else {
-            await deviceApi.uploadMacvlan(this.data.android_sdk, `${this.currentDir}/${file.name}`, file);
-        }
-
+        await deviceApi.upload(this.data.hostIp, this.data.name, `${this.currentDir}/${file.name}`, file, this.data.macvlan, this.data.android_sdk);
         await this.ls();
     }
 

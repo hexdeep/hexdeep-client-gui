@@ -1,5 +1,6 @@
 import { Component } from 'vue-property-decorator';
 import VueRouter, { RawLocation } from "vue-router";
+import { AUTH_CODE_QUERY_KEY, gatewayState } from "@/common/gateway";
 
 Component.registerHooks(['beforeRouteEnter', 'beforeRouteLeave', 'beforeRouteUpdate']);
 const nav = () => import("@/pages/nav/nav");
@@ -19,7 +20,7 @@ export const router = new VueRouter({
         {
             name: "home",
             path: "/",
-            redirect: { name: "vm" },
+            redirect: (to) => ({ name: "vm", query: to.query }),
         },
         {
             name: "vm",
@@ -77,11 +78,15 @@ VueRouter.prototype.maybeBack = function (this: VueRouter, location?: RawLocatio
 };
 
 router.beforeEach((to, from, next) => {
-    // if (to.name != "login") {
-    //     next({ name: "login", query: { redirect: to.fullPath } });
-    // } else {
-    //     next();
-    // }
+    if (gatewayState.enabled && gatewayState.rawAuthParam && !to.query[AUTH_CODE_QUERY_KEY]) {
+        next({
+            path: to.path,
+            query: { ...to.query, [AUTH_CODE_QUERY_KEY]: gatewayState.rawAuthParam },
+            hash: to.hash,
+            replace: true,
+        });
+        return;
+    }
     next();
 });
 

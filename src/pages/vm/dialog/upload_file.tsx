@@ -54,9 +54,10 @@ export class UploadFileDialog extends CommonDialog<DeviceInfo[], boolean> {
 
             // 初始化进度条
             this.progresses = {};
-            for (let ip of Object.keys(this.ips)) {
-                for (const sdk of this.ips[ip].map(x => x.android_sdk)) {
-                    this.progresses[sdk] = {
+            for (const ip of Object.keys(this.ips)) {
+                for (const dev of this.ips[ip]) {
+                    const label = `${ip}(${dev.index}-${getSuffixName(dev.name)})`;
+                    this.progresses[label] = {
                         progress: 0,
                         start: true,
                         starttm: Date.now(),
@@ -70,36 +71,34 @@ export class UploadFileDialog extends CommonDialog<DeviceInfo[], boolean> {
 
             const uploadTasks: Promise<any>[] = [];
 
-
-            for (let ip of Object.keys(this.ips)) {
-                const android_sdks = this.ips[ip].map(x => x.android_sdk);
-                for (const android_sdk of android_sdks) {
+            for (const ip of Object.keys(this.ips)) {
+                for (const dev of this.ips[ip]) {
+                    const label = `${ip}(${dev.index}-${getSuffixName(dev.name)})`;
                     const task = (async () => {
-                        // 这里复用外层读取的 arrayBuffer，直接创建新 File
-
                         try {
-                            const res = await deviceApi.uploadToDockerMacvlanWithoutHandlerError(
-                                android_sdk,
+                            const res = await deviceApi.uploadToDockerRaw(
+                                ip,
+                                dev.name,
                                 `${this.item.path || "/sdcard"}/${fileRaw.name}`,
                                 fileRaw,
                                 (progressEvent) => {
-                                    const p = this.progresses[android_sdk];
+                                    const p = this.progresses[label];
                                     if (p) {
                                         p.progress = Math.round((progressEvent.progress || 0) * 100);
                                         p.bytesPerSecond = progressEvent.loaded / ((Date.now() - p.starttm) / 1000);
                                         this.progresses = { ...this.progresses };
                                     }
-                                }
+                                },
+                                dev.android_sdk
                             );
 
                             console.log(res.data);
-                            this.responses[android_sdk] = res.data;
+                            this.responses[label] = res.data;
                             this.responses = { ...this.responses };
                             return res;
                         } catch (err) {
-                            this.responses[android_sdk] = { code: 1, err: err || "upload fail" };
+                            this.responses[label] = { code: 1, err: err || "upload fail" };
                         }
-
                     })();
 
                     uploadTasks.push(task);

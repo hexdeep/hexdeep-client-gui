@@ -1,6 +1,5 @@
-import { Config } from "@/common/Config";
+import { formatGatewayError } from "@/common/gateway";
 import { AxiosResponse } from "axios";
-import urlJoin from "url-join";
 
 /** super_sdk 响应里 code 不是 200 时抛出的错误，带上 code 供调用方做状态判断（而不是匹配 message 文本） */
 export class ApiCodeError extends Error {
@@ -16,12 +15,23 @@ export const CONTAINER_LIMIT_EXCEEDED_CODE = 5;
 export class ApiBase {
     protected async handleError(res: Response) {
         const text = await res.text();
-        var json: any;
+        let json: any;
         try {
             json = JSON.parse(text);
         } catch (e: any) {
+            if (!res.ok) {
+                throw new Error(`HTTP ${res.status}: ${text || res.statusText}`);
+            }
             throw new Error(e.message ?? text ?? "unknown error");
         }
+        // core-gateway 原生信封：{ code: "OK" | "<ERROR_CODE>", data }
+        if (typeof json.code === "string") {
+            if (json.code !== "OK") {
+                throw new Error(formatGatewayError(json.code, res.status));
+            }
+            return json.data;
+        }
+        // super_sdk / host_server / and_api 透传信封：{ code: 200, err, data }
         if (json.code !== 200) {
             throw new ApiCodeError(json.err ?? text ?? "unknown error", json.code);
         }
@@ -29,17 +39,16 @@ export class ApiBase {
     }
 
     protected async handleAxiosError(res: AxiosResponse) {
-        var json: any = res.data;
-        try {
-            if (json.code !== 200) {
-                throw new Error(json.err ?? "unknown error");
+        const json: any = res.data;
+        if (json && typeof json.code === "string") {
+            if (json.code !== "OK") {
+                throw new Error(formatGatewayError(json.code, res.status));
             }
             return json.data;
-        } catch (e: any) {
-            throw new Error(e.message ?? "unknown error");
         }
+        if (json?.code !== 200) {
+            throw new Error(json?.err ?? "unknown error");
+        }
+        return json.data;
     }
-
-
-
 }

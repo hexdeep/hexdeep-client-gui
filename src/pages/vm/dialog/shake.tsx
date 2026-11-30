@@ -27,7 +27,7 @@ export class ShakeDialog extends CommonDialog<DeviceInfo, boolean> {
         if (!this.device) return;
         try {
             this.loading = true;
-            this.count = (await deviceApi.getShake(this.device.android_sdk)) || 0;
+            this.count = (await deviceApi.getShake(this.device.hostIp, this.device.name, this.device.android_sdk)) || 0;
         } catch (error) {
             this.$message.error(`${error}`);
         } finally {
@@ -38,7 +38,7 @@ export class ShakeDialog extends CommonDialog<DeviceInfo, boolean> {
     @ErrorProxy({ success: i18n.t("success"), loading: i18n.t("loading") })
     protected override async onConfirm() {
         if (!this.device) throw new Error("device is null");
-        await deviceApi.setShake(this.device.android_sdk, this.count);
+        await deviceApi.setShake(this.device.hostIp, this.device.name, this.count, this.device.android_sdk);
         this.close(true);
     }
 

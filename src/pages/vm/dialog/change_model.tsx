@@ -20,13 +20,7 @@ export class ChangeModelDialog extends CommonDialog<DeviceInfo, boolean> {
 
     @ErrorProxy({ success: i18n.t("changeModel.success"), loading: i18n.t("loading"), validatForm: "formRef" })
     protected override async onConfirm() {
-        console.log(this.data, this.model_id);
-        if (!this.data.macvlan) {
-            await deviceApi.changeModel(this.data.hostIp, this.data.name, this.model_id);
-        } else {
-            await deviceApi.changeModelMacvlan(this.data.android_sdk, this.model_id);
-        }
-
+        await deviceApi.changeModel(this.data.hostIp, this.data.name, this.model_id, "", this.data.macvlan, this.data.android_sdk);
         this.close(true);
     }
 

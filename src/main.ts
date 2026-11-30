@@ -3,7 +3,6 @@ import "@/lib/object-extends";
 import 'element-ui/lib/theme-chalk/index.css';
 import Vue from "vue";
 import VueRouter from "vue-router";
-import { deviceApi } from "./api/device_api";
 import { Config } from "./common/Config";
 import { i18n } from "./i18n/i18n";
 import './install_eleui';
@@ -33,6 +32,4 @@ const app = new Vue({
     render: h => h(UIRoot),
 }).$mount("#app");
 
-deviceApi.checkDisk(Config.host).catch((e: any) => {
-    app.$message.error(e?.message ?? "存储检测异常");
-});
+void app;

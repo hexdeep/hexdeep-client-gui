@@ -1,10 +1,6 @@
-if (!window["ENV"]) {
-    setTimeout(() => {
-        document.write("Config is not loaded");
-    }, 1000);
-}
+const envObj: Record<string, any> = (window as any)["ENV"] || {};
 
 export const Config = {
-    title: ENV.VITE_APP_TITLE as string,
-    host: ENV.VITE_APP_HOST as string,
+    title: (envObj.VITE_APP_TITLE as string) || "HexDeep",
+    host: (envObj.VITE_APP_HOST as string) || window.location.hostname || "",
 };

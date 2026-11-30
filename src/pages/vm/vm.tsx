@@ -2,6 +2,7 @@ import { deviceApi } from "@/api/device_api";
 import { DeviceInfo, HostInfo, ImageInfo, MyConfig, MyTreeNode, TreeConfig } from "@/api/device_define";
 import { filterWithConfig, getSuffixName, sortDevices } from "@/common/common";
 import { Config } from "@/common/Config";
+import { isGatewayMode } from "@/common/gateway";
 import { i18n } from "@/i18n/i18n";
 import { Column, Row } from "@/lib/container";
 import { ErrorProxy } from "@/lib/error_handle";
@@ -83,7 +84,10 @@ export default class VMPage extends Vue {
                 // server 已按主机机型过滤镜像，跨机型时需要按所有 host 拉取后合并去重，
                 // 否则 dev_list 通过 address 反查 image 时可能找不到。
                 const hosts = this.hosts.length ? this.hosts : await deviceApi.getHosts();
-                const targets = hosts.length ? hosts.map(h => h.address) : [Config.host];
+                const targets = hosts.length
+                    ? hosts.map(h => h.address)
+                    : (isGatewayMode() ? [] : [Config.host]);
+                if (targets.length === 0) return;
                 const results = await Promise.allSettled(targets.map(ip => deviceApi.getImages(ip)));
                 const merged = new Map<string, ImageInfo>();
                 results.forEach(r => {

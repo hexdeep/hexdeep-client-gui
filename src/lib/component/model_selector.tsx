@@ -10,7 +10,6 @@ import { i18n } from '@/i18n/i18n';
 import { DeviceInfo, MobileModelDimensions, MobileModelFile } from '@/api/device_define';
 import { CUSTOM_MODEL_VALUE, getOrLoadMobileModelList, MobileModelGroup, MobileModelOption, RANDOM_BRAND, RANDOM_MODEL_VALUE } from './mobile_model_loader';
 import { MobileModelToolDownloadDialog } from './v2_tool_dialog';
-import { makeVmApiUrl } from '@/common/common';
 
 /**
  * 机型选择器
@@ -316,13 +315,16 @@ export class ModelSelectotDialog extends CommonDialog<IModelDialogData, IModelSe
         }
     }
 
-    private downloadUploadedModel(model: MobileModelFile, event: Event) {
+    private async downloadUploadedModel(model: MobileModelFile, event: Event) {
         event.stopPropagation();
         event.preventDefault();
         if (!this.ip || !model.path) return;
 
-        const link = makeVmApiUrl("host/download", this.ip) + `?path=${encodeURIComponent(model.path)}`;
-        location.href = link;
+        try {
+            await deviceApi.downloadHostFile(this.ip, model.path);
+        } catch (error) {
+            this.$message.error(`${error}`);
+        }
     }
 
     private findModelOption(value: number): MobileModelOption | undefined {
@@ -417,7 +419,7 @@ export class ModelSelectotDialog extends CommonDialog<IModelDialogData, IModelSe
         }
         if (this.immediateSubmit) {
             if (!this.device) throw new Error("device is null");
-            await deviceApi.changeModelMacvlan(this.device.android_sdk, modelId, source);
+            await deviceApi.changeModel(this.device.hostIp, this.device.name, modelId, source, this.device.macvlan ?? true, this.device.android_sdk);
         }
         this.close({ model_id: modelId, manufacturer, source, option: selectedOption, applyDimensions });
     }

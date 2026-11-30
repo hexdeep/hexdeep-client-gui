@@ -1,5 +1,6 @@
 import { DeviceInfo } from "@/api/device_define";
 import { getSuffixName, makeVmWsApiUrl } from "@/common/common";
+import { gatewayWsUrl, isGatewayMode } from "@/common/gateway";
 import { CommonDialog, Dialog } from "@/lib/dialog/dialog";
 import { MyButton } from "@/lib/my_button";
 import { FitAddon } from "@xterm/addon-fit";
@@ -197,8 +198,10 @@ export class AdbShellDialog extends CommonDialog<DeviceInfo, void> {
     }
 
     private connect(session: AdbSession) {
-        const url = makeVmWsApiUrl("and_api/shell_ws", session.data.hostIp, session.data.name);
-        const ws = new WebSocket(url);
+        const url = isGatewayMode()
+            ? gatewayWsUrl(`and_api/shell_ws/${encodeURIComponent(session.data.name)}`, session.data.hostIp)
+            : makeVmWsApiUrl("and_api/shell_ws", session.data.hostIp, session.data.name);
+        const ws = new WebSocket(url.toString());
         ws.binaryType = "arraybuffer";
         session.ws = ws;
 

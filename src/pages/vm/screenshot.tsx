@@ -36,12 +36,11 @@ export class Screenshot extends tsx.Component<IProps> {
 
             const generation = this.generation;
             const deviceInstanceKey = this.deviceInstanceKey;
-            const androidSdk = this.device.android_sdk;
             if (this.busyGeneration === generation) return;
 
             try {
                 this.busyGeneration = generation;
-                const blob = await deviceApi.screenshotMacvlan(androidSdk);
+                const blob = await deviceApi.screenshot(this.device.hostIp, this.device.name, 1, this.device.android_sdk);
                 if (blob?.size > 100 && this.isCurrentDevice(generation, deviceInstanceKey)) {
                     this.updateImg(blob, generation, deviceInstanceKey);
                 }
