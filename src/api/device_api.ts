@@ -1612,10 +1612,9 @@ class DeviceApi extends ApiBase {
     }
 
     public async getDockerImagesWithUsage(ip: string): Promise<DockerImageUsageInfo[]> {
-        if (isGatewayMode()) {
-            throw new Error("云端网关暂不支持镜像占用详情查询，请使用清理未使用镜像");
-        }
-        const result = await fetch(makeVmApiUrl("image_api/list_with_usage", ip));
+        const result = isGatewayMode()
+            ? await gatewayFetch("image_api/list_with_usage", {}, ip)
+            : await fetch(makeVmApiUrl("image_api/list_with_usage", ip));
         return await this.handleError(result);
     }
 
