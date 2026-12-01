@@ -9,6 +9,7 @@ import { InstanceSlotPicker } from "./instance_slot_picker";
 import { CUSTOM_MODEL_VALUE, getOrLoadMobileModelList, MobileModelGroup } from "./mobile_model_loader";
 import { S5FormItems } from "./s5_form_items";
 import { isImageVersionCompatibleByModelVersion } from "@/common/common";
+import { isGatewayMode } from "@/common/gateway";
 import Vue, { VNode } from 'vue';
 
 @Component
@@ -100,6 +101,9 @@ export class CreateForm extends tsx.Component<IPorps, IEvents, ISlots> {
         if (this.data.magisk_enable === undefined) {
             this.$set(this.data, "magisk_enable", 0);
         }
+        if (isGatewayMode()) {
+            this.$set(this.data, "docker_registry", "");
+        }
         // 型号(model_id)选择器不在更新流程展示（改了也不生效，见 CreateFormVersionFields），
         // 机型列表仅创建流程需要拉取
         if (!this.isUpdate) {
@@ -111,6 +115,10 @@ export class CreateForm extends tsx.Component<IPorps, IEvents, ISlots> {
 
     @Watch("dockerRegistries", { immediate: true })
     onDockerRegistriesChange(list: string[]) {
+        if (isGatewayMode()) {
+            if (this.data.docker_registry) this.$set(this.data, "docker_registry", "");
+            return;
+        }
         if (
             list &&
             list.length > 0 &&
@@ -123,6 +131,10 @@ export class CreateForm extends tsx.Component<IPorps, IEvents, ISlots> {
 
     @Watch("data.image_addr")
     onImageAddrChange(newVal: string) {
+        if (isGatewayMode()) {
+            if (this.data.docker_registry) this.$set(this.data, "docker_registry", "");
+            return;
+        }
         if (newVal === "[customImage]") {
             // 选择自定义镜像时，清空镜像加速
             this.$set(this.data, "docker_registry", "");
@@ -364,44 +376,46 @@ export class CreateForm extends tsx.Component<IPorps, IEvents, ISlots> {
                     </el-form-item>
                 </Row>
 
-                <el-form-item
-                    label={this.$t("create.docker_registry")}
-                    prop="docker_registry"
-                >
-                    <div style="display: flex; align-items: center; gap: 12px;">
-                        <el-select
-                            v-model={this.data.docker_registry}
-                            placeholder={this.$t("create.select_docker_registry")}
-                            filterable
-                            allow-create
-                            clearable
-                            disabled={this.data.image_addr === "[customImage]"}
-                            style="flex: 1;"
-                        >
-                            {this.dockerRegistries.map(registry => (
-                                <el-option
-                                    key={registry}
-                                    label={registry}
-                                    value={registry}
-                                />
-                            ))}
-                        </el-select>
+                {!isGatewayMode() && (
+                    <el-form-item
+                        label={this.$t("create.docker_registry")}
+                        prop="docker_registry"
+                    >
+                        <div style="display: flex; align-items: center; gap: 12px;">
+                            <el-select
+                                v-model={this.data.docker_registry}
+                                placeholder={this.$t("create.select_docker_registry")}
+                                filterable
+                                allow-create
+                                clearable
+                                disabled={this.data.image_addr === "[customImage]"}
+                                style="flex: 1;"
+                            >
+                                {this.dockerRegistries.map(registry => (
+                                    <el-option
+                                        key={registry}
+                                        label={registry}
+                                        value={registry}
+                                    />
+                                ))}
+                            </el-select>
 
-                        <el-link
-                            type="primary"
-                            underline={false}
-                            href={`https://download.hexdeep.com/super_sdk/docker_registry.exe?t=${Date.now()}`}
-                            target="_blank"
-                        >
-                            {this.$t("create.download_docker_registry")}
-                        </el-link>
-                    </div>
-                    {this.data.image_addr === "[customImage]" && (
-                        <div style="color: #909399; font-size: 12px; margin-top: 4px;">
-                            {this.$t("create.custom_image_no_registry")}
+                            <el-link
+                                type="primary"
+                                underline={false}
+                                href={`https://download.hexdeep.com/super_sdk/docker_registry.exe?t=${Date.now()}`}
+                                target="_blank"
+                            >
+                                {this.$t("create.download_docker_registry")}
+                            </el-link>
                         </div>
-                    )}
-                </el-form-item>
+                        {this.data.image_addr === "[customImage]" && (
+                            <div style="color: #909399; font-size: 12px; margin-top: 4px;">
+                                {this.$t("create.custom_image_no_registry")}
+                            </div>
+                        )}
+                    </el-form-item>
+                )}
 
                 {/* 老板说先不做界面：开机时长(offset)输入框暂时注释掉，仅隐藏 UI，其余 JS 逻辑(类型/fixNumber 空值处理/请求透传)保持不变 */}
                 {/* <el-form-item label={this.$t("create.offset")} prop="offset" scopedSlots={{ label: () => this.labelWithTip(this.$t("create.offset") as string, this.$t("create.offset_tip") as string) }}>

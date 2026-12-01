@@ -12,6 +12,7 @@ import { Watch } from 'vue-property-decorator';
 import { VipHostSelectDialog } from "./vip_host_select";
 import { orderApi } from "@/api/order_api";
 import { isImageVersionCompatibleByModelVersion, timeDiff } from "@/common/common";
+import { isGatewayMode } from "@/common/gateway";
 
 @Dialog
 export class ChangeImageDialog extends CommonDialog<DeviceInfo[], boolean> {
@@ -29,9 +30,14 @@ export class ChangeImageDialog extends CommonDialog<DeviceInfo[], boolean> {
         deviceApi.getImages(this.data.first.hostIp).then((images) => {
             this.images = images;
         });
-        deviceApi.getDockerRegistries(this.data.first.hostIp).then((list) => {
-            this.dockerRegistries = Array.isArray(list) ? list : [];
-        });
+        if (isGatewayMode()) {
+            this.dockerRegistries = [];
+            this.$set(this.obj, "docker_registry", "");
+        } else {
+            deviceApi.getDockerRegistries(this.data.first.hostIp).then((list) => {
+                this.dockerRegistries = Array.isArray(list) ? list : [];
+            });
+        }
         // 检查当前主机VIP状态
         this.checkVipStatus();
         // 获取所有主机列表（用于打开VIP选择弹框）
@@ -135,7 +141,7 @@ export class ChangeImageDialog extends CommonDialog<DeviceInfo[], boolean> {
                         hostIp: ip,
                         imageAddress: image_addr,
                         repository: pulledRepository,
-                        dockerRegistry: this.obj.docker_registry,
+                        dockerRegistry: isGatewayMode() ? undefined : this.obj.docker_registry,
                     });
                     if (re?.canceled) return;
                     if (re?.error) throw new Error(re.error);
@@ -148,6 +154,10 @@ export class ChangeImageDialog extends CommonDialog<DeviceInfo[], boolean> {
 
     @Watch("dockerRegistries", { immediate: true })
     onDockerRegistriesChange(list: string[]) {
+        if (isGatewayMode()) {
+            if (this.obj.docker_registry) this.$set(this.obj, "docker_registry", "");
+            return;
+        }
         if (
             list &&
             list.length > 0 &&
@@ -160,6 +170,10 @@ export class ChangeImageDialog extends CommonDialog<DeviceInfo[], boolean> {
 
     @Watch("obj.image_addr")
     onImageAddrChange(newVal: string) {
+        if (isGatewayMode()) {
+            if (this.obj.docker_registry) this.$set(this.obj, "docker_registry", "");
+            return;
+        }
         if (newVal === "[customImage]") {
             // 选择自定义镜像时，清空镜像加速
             this.$set(this.obj, "docker_registry", "");
@@ -214,44 +228,46 @@ export class ChangeImageDialog extends CommonDialog<DeviceInfo[], boolean> {
                     <el-input v-model={this.obj.custom_image} />
                 </el-form-item>}
 
-                <el-form-item
-                    label={this.$t("create.docker_registry")}
-                    prop="docker_registry"
-                >
-                    <div style="display: flex; align-items: center; gap: 12px;">
-                        <el-select
-                            v-model={this.obj.docker_registry}
-                            placeholder={this.$t("create.select_docker_registry")}
-                            filterable
-                            allow-create
-                            clearable
-                            disabled={this.obj.image_addr === "[customImage]"}
-                            style="flex: 1;"
-                        >
-                            {this.dockerRegistries.map(registry => (
-                                <el-option
-                                    key={registry}
-                                    label={registry}
-                                    value={registry}
-                                />
-                            ))}
-                        </el-select>
+                {!isGatewayMode() && (
+                    <el-form-item
+                        label={this.$t("create.docker_registry")}
+                        prop="docker_registry"
+                    >
+                        <div style="display: flex; align-items: center; gap: 12px;">
+                            <el-select
+                                v-model={this.obj.docker_registry}
+                                placeholder={this.$t("create.select_docker_registry")}
+                                filterable
+                                allow-create
+                                clearable
+                                disabled={this.obj.image_addr === "[customImage]"}
+                                style="flex: 1;"
+                            >
+                                {this.dockerRegistries.map(registry => (
+                                    <el-option
+                                        key={registry}
+                                        label={registry}
+                                        value={registry}
+                                    />
+                                ))}
+                            </el-select>
 
-                        <el-link
-                            type="primary"
-                            underline={false}
-                            href={`https://download.hexdeep.com/tools/docker_registry.exe?t=${Date.now()}`}
-                            target="_blank"
-                        >
-                            {this.$t("create.download_docker_registry")}
-                        </el-link>
-                    </div>
-                    {this.obj.image_addr === "[customImage]" && (
-                        <div style="color: #909399; font-size: 12px; margin-top: 4px;">
-                            {this.$t("create.custom_image_no_registry")}
+                            <el-link
+                                type="primary"
+                                underline={false}
+                                href={`https://download.hexdeep.com/tools/docker_registry.exe?t=${Date.now()}`}
+                                target="_blank"
+                            >
+                                {this.$t("create.download_docker_registry")}
+                            </el-link>
                         </div>
-                    )}
-                </el-form-item>
+                        {this.obj.image_addr === "[customImage]" && (
+                            <div style="color: #909399; font-size: 12px; margin-top: 4px;">
+                                {this.$t("create.custom_image_no_registry")}
+                            </div>
+                        )}
+                    </el-form-item>
+                )}
 
             </el-form>
         );

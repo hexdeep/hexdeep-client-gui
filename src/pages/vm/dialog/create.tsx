@@ -4,6 +4,7 @@ import { CreateParam, CreatedVmInfo, DockerEditParam, HostInfo, ImageInfo, TreeC
 import { RentalInfo } from "@/api/order_define";
 import { i18n } from "@/i18n/i18n";
 import { getSuffixName, isImageVersionCompatibleByModelVersion, normalizeMobileModelVersion, timeDiff, Tools } from '@/common/common';
+import { isGatewayMode } from '@/common/gateway';
 import { CommonDialog, Dialog } from "@/lib/dialog/dialog";
 import { ErrorProxy } from "@/lib/error_handle";
 import { MyButton } from "@/lib/my_button";
@@ -134,9 +135,14 @@ export class CreateDialog extends CommonDialog<DockerEditParam, CreateParam> {
         deviceApi.getImages(this.data.info.hostIp).then((images) => {
             this.images = images;
         });
-        deviceApi.getDockerRegistries(this.data.info.hostIp).then((list) => {
-            this.dockerRegistries = Array.isArray(list) ? list : [];
-        });
+        if (isGatewayMode()) {
+            this.dockerRegistries = [];
+            this.data.obj.docker_registry = "";
+        } else {
+            deviceApi.getDockerRegistries(this.data.info.hostIp).then((list) => {
+                this.dockerRegistries = Array.isArray(list) ? list : [];
+            });
+        }
     }
 
     // 允许在创建/更新云机的同时打开镜像管理，添加/删除镜像后刷新当前表单可选的镜像列表
@@ -239,7 +245,7 @@ export class CreateDialog extends CommonDialog<DockerEditParam, CreateParam> {
                     hostIp: this.data.info.hostIp,
                     imageAddress: image_addr!,
                     repository: pulledRepository,
-                    dockerRegistry: this.data.obj.docker_registry,
+                    dockerRegistry: isGatewayMode() ? undefined : this.data.obj.docker_registry,
                 });
                 if (re?.canceled) return;
                 if (re?.error) throw new Error(re.error);

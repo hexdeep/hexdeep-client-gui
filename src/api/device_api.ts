@@ -986,10 +986,7 @@ class DeviceApi extends ApiBase {
         progress: (progressEvent: ProgressEvent) => void
     ): { promise: Promise<any>; cancel: () => void } {
         if (isGatewayMode()) {
-            return {
-                promise: Promise.reject(new Error("云端网关暂不支持上传自定义固件包")),
-                cancel: () => {},
-            };
+            return this.uploadCustomFirmwareViaGateway(ip, file, progress);
         }
         const xhr = new XMLHttpRequest();
         const promise = new Promise((resolve, reject) => {
@@ -1016,6 +1013,192 @@ class DeviceApi extends ApiBase {
             xhr.send(formData);
         });
         return { promise, cancel: () => xhr.abort() };
+    }
+
+    /**
+     * 网关模式上传自定义固件：
+     * 1. GET /api/access/relay-nodes 获取在线且支持 HTTP 的中继节点并随机挑选一个
+     * 2. POST /api/access/file-uploads?relayId=<id>（kind="firmware_upload"）申请流式上传任务
+     * 3. PUT 原始 zip 文件到返回的 uploadUrl（携带 Authorization: Bearer <token>）
+     * 4. 轮询 GET /api/access/file-uploads/<taskId> 直到设备刷写完成
+     */
+    private uploadCustomFirmwareViaGateway(
+        ip: string,
+        file: File,
+        progress: (progressEvent: ProgressEvent) => void
+    ): { promise: Promise<any>; cancel: () => void } {
+        let cancelled = false;
+        let activeXhr: XMLHttpRequest | null = null;
+        let pollTimer: any = null;
+        let activeTaskId = "";
+        let rejectOuter: (reason?: any) => void = () => {};
+
+        const run = async (): Promise<any> => {
+            if (!file.name.toLowerCase().endsWith(".zip")) {
+                throw new Error("自定义固件包仅支持 .zip 格式");
+            }
+
+            // 1. 查询中继节点列表，筛选在线且支持 HTTP 上传的节点并随机打乱
+            const nodesRes = await gatewayFetch("access/relay-nodes", {}, ip);
+            const rawNodes = (await this.handleError(nodesRes)) as Array<{
+                id: number;
+                name?: string;
+                http?: boolean;
+                lastSeenAt?: string;
+            }>;
+            if (cancelled) throw "aborted";
+
+            const httpNodes = (Array.isArray(rawNodes) ? rawNodes : []).filter((n) => n && n.http && n.id > 0);
+            const now = Date.now();
+            const ONLINE_WINDOW_MS = 6 * 60 * 1000;
+            const onlineNodes = httpNodes.filter((n) => {
+                if (!n.lastSeenAt) return false;
+                const ts = Date.parse(n.lastSeenAt);
+                return Number.isFinite(ts) && now - ts < ONLINE_WINDOW_MS;
+            });
+            const candidates = onlineNodes.length > 0
+                ? [...onlineNodes]
+                : httpNodes.filter((n) => Boolean(n.lastSeenAt));
+            if (candidates.length === 0) {
+                throw new Error("没有可用的在线中继节点（支持 HTTP 上传）");
+            }
+            for (let i = candidates.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+            }
+
+            // 2. 使用随机选出的在线中继节点创建 firmware_upload 任务（若该节点刚离线则尝试下一个候选节点）
+            let uploadInfo: { taskId: string; uploadUrl: string; token: string } | null = null;
+            let lastErr: Error | null = null;
+            for (const node of candidates) {
+                if (cancelled) throw "aborted";
+                const createRes = await gatewayFetch(
+                    `access/file-uploads?relayId=${encodeURIComponent(String(node.id))}`,
+                    {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            kind: "firmware_upload",
+                            fileName: file.name,
+                            size: file.size,
+                        }),
+                    },
+                    ip
+                );
+                const text = await createRes.text();
+                let json: any;
+                try {
+                    json = JSON.parse(text);
+                } catch {
+                    throw new Error(`创建固件上传任务失败 (HTTP ${createRes.status})`);
+                }
+                if (createRes.ok && json?.code === "OK" && json.data?.taskId && json.data?.uploadUrl && json.data?.token) {
+                    uploadInfo = json.data;
+                    break;
+                }
+                const errCode = typeof json?.code === "string" ? json.code : "";
+                lastErr = new Error(errCode ? formatGatewayError(errCode, createRes.status) : `创建固件上传任务失败 (HTTP ${createRes.status})`);
+                if (errCode !== "RELAY_NODE_UNAVAILABLE") {
+                    throw lastErr;
+                }
+            }
+            if (!uploadInfo) {
+                throw lastErr || new Error("没有可用的在线中继节点");
+            }
+
+            activeTaskId = uploadInfo.taskId;
+            if (cancelled) {
+                gatewayFetch(`access/file-uploads/${encodeURIComponent(activeTaskId)}`, { method: "DELETE" }, ip).catch(() => {});
+                throw "aborted";
+            }
+
+            // 3. 通过 PUT 流式上传原始文件到中继节点 uploadUrl
+            await new Promise<void>((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                activeXhr = xhr;
+                xhr.open("PUT", uploadInfo!.uploadUrl, true);
+                xhr.setRequestHeader("Authorization", `Bearer ${uploadInfo!.token}`);
+                xhr.upload.onprogress = progress;
+                xhr.onload = () => {
+                    activeXhr = null;
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        resolve();
+                        return;
+                    }
+                    let msg = `固件上传失败 (HTTP ${xhr.status})`;
+                    try {
+                        const j = JSON.parse(xhr.responseText);
+                        if (j?.code) msg = formatGatewayError(String(j.code), xhr.status);
+                        else if (j?.message) msg = String(j.message);
+                    } catch {
+                        // ignore
+                    }
+                    reject(new Error(msg));
+                };
+                xhr.onerror = () => {
+                    activeXhr = null;
+                    reject(new Error("上传到中继节点时发生网络错误"));
+                };
+                xhr.onabort = () => {
+                    activeXhr = null;
+                    reject("aborted");
+                };
+                xhr.send(file);
+            });
+
+            // 4. 轮询设备刷写结果
+            while (!cancelled) {
+                const pollRes = await gatewayFetch(
+                    `access/file-uploads/${encodeURIComponent(activeTaskId)}`,
+                    {},
+                    ip
+                );
+                const task = await this.handleError(pollRes);
+                if (cancelled) throw "aborted";
+                if (task.state === "succeeded") {
+                    return "ok";
+                }
+                if (task.state === "failed" || task.state === "unknown") {
+                    throw new Error(task.error || "固件刷写失败");
+                }
+                if (task.state === "cancelled") {
+                    throw "aborted";
+                }
+                await new Promise<void>((resolve) => {
+                    pollTimer = setTimeout(resolve, 1000);
+                });
+            }
+            throw "aborted";
+        };
+
+        const promise = new Promise<any>((resolve, reject) => {
+            rejectOuter = reject;
+            run()
+                .then(resolve)
+                .catch((err) => {
+                    if (cancelled || err === "aborted" || err?.name === "AbortError") reject("aborted");
+                    else reject(err);
+                });
+        });
+
+        const cancel = () => {
+            if (cancelled) return;
+            cancelled = true;
+            if (pollTimer) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+            }
+            if (activeXhr) {
+                activeXhr.abort();
+                activeXhr = null;
+            }
+            if (activeTaskId) {
+                gatewayFetch(`access/file-uploads/${encodeURIComponent(activeTaskId)}`, { method: "DELETE" }, ip).catch(() => {});
+            }
+            rejectOuter("aborted");
+        };
+
+        return { promise, cancel };
     }
 
     // ---- 宿主机启动项 ----
@@ -1330,60 +1513,9 @@ class DeviceApi extends ApiBase {
         let activeCancel: (() => void) | null = null;
         let rejectOuter: (reason?: any) => void = () => {};
 
-        const runPullProgressStream = (): { promise: Promise<any>; cancel: () => void } => {
-            const controller = new AbortController();
-            const params = new URLSearchParams({ address: addr });
-            if (repository) params.set("repository", repository);
-            if (dockerRegistry) params.set("registry_ip", dockerRegistry);
-
-            const p = (async () => {
-                const res = await gatewayFetch(
-                    `image_api/pull_progress?${params.toString()}`,
-                    { method: "GET", signal: controller.signal },
-                    ip
-                );
-                if (!res.ok || !res.body) return await this.handleError(res);
-                const reader = res.body.getReader();
-                const decoder = new TextDecoder("utf-8");
-                let tailText = "";
-                let tickCount = 0;
-                while (true) {
-                    const { done, value } = await reader.read();
-                    if (done) break;
-                    if (!value || value.length === 0) continue;
-                    let nonZeroStart = -1;
-                    for (let i = 0; i < value.length; i++) {
-                        if (value[i] !== 0) {
-                            nonZeroStart = i;
-                            break;
-                        }
-                        tickCount++;
-                    }
-                    if (onProgress && tickCount > 0) {
-                        onProgress(Math.min(99, tickCount), "拉取中...");
-                    }
-                    if (nonZeroStart >= 0) {
-                        tailText += decoder.decode(value.subarray(nonZeroStart), { stream: true });
-                    }
-                }
-                tailText += decoder.decode();
-                const trimmed = tailText.replace(/\0/g, "").trim();
-                if (!trimmed) return "ok";
-                const json = JSON.parse(trimmed);
-                if (typeof json.code === "string") {
-                    if (json.code !== "OK") throw new Error(formatGatewayError(json.code, res.status));
-                    return json.data;
-                }
-                if (json.code !== 200) throw new ApiCodeError(json.err || "拉取失败", json.code);
-                onProgress?.(100, "完成");
-                return json.data;
-            })();
-
-            return { promise: p, cancel: () => controller.abort() };
-        };
-
+        // 网关模式拉取镜像强制不使用镜像缓存（忽略 dockerRegistry），直接走 /access/image-pulls 任务接口
         const runAccessImagePull = async (): Promise<any> => {
-            const isUrl = addr.startsWith("https://");
+            const isUrl = /^https?:\/\//i.test(addr);
             const body: Record<string, any> = {
                 imageAddress: addr,
                 source: isUrl ? "url" : "catalog",
@@ -1406,15 +1538,6 @@ class DeviceApi extends ApiBase {
                 throw new Error(`拉取启动失败 (HTTP ${startRes.status})`);
             }
             if (!startRes.ok || startJson.code !== "OK") {
-                if (
-                    startJson.code === "IMAGE_NOT_IN_CATALOG" ||
-                    startJson.code === "INVALID_IMAGE_URL" ||
-                    startJson.code === "INVALID_REQUEST_BODY"
-                ) {
-                    const fallback = runPullProgressStream();
-                    activeCancel = fallback.cancel;
-                    return await fallback.promise;
-                }
                 throw new Error(formatGatewayError(startJson.code, startRes.status));
             }
 
@@ -1449,18 +1572,12 @@ class DeviceApi extends ApiBase {
 
         const promise = new Promise<any>((resolve, reject) => {
             rejectOuter = reject;
-            const canUseAccessPull = !dockerRegistry && (!addr.includes("://") || addr.startsWith("https://"));
-            const exec = canUseAccessPull
-                ? runAccessImagePull()
-                : (() => {
-                      const s = runPullProgressStream();
-                      activeCancel = s.cancel;
-                      return s.promise;
-                  })();
-            exec.then(resolve).catch((err) => {
-                if (cancelled || err === "aborted" || err?.name === "AbortError") reject("aborted");
-                else reject(err);
-            });
+            runAccessImagePull()
+                .then(resolve)
+                .catch((err) => {
+                    if (cancelled || err === "aborted" || err?.name === "AbortError") reject("aborted");
+                    else reject(err);
+                });
         });
 
         const cancel = () => {

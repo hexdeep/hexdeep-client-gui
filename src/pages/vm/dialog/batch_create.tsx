@@ -17,6 +17,7 @@ import { PullImageDialog } from './pull_image';
 import { VipHostSelectDialog } from "./vip_host_select";
 import { orderApi } from "@/api/order_api";
 import { isImageVersionCompatibleByModelVersion, timeDiff } from "@/common/common";
+import { isGatewayMode } from "@/common/gateway";
 
 
 @Dialog
@@ -40,9 +41,14 @@ export class BatchCreateDialog extends CommonDialog<DockerBatchCreateParam, bool
         deviceApi.getImages(this.data.hostIp.first).then((images) => {
             this.images = images;
         });
-        deviceApi.getDockerRegistries(this.data.hostIp.first).then((list) => {
-            this.dockerRegistries = Array.isArray(list) ? list : [];
-        });
+        if (isGatewayMode()) {
+            this.dockerRegistries = [];
+            this.data.obj.docker_registry = "";
+        } else {
+            deviceApi.getDockerRegistries(this.data.hostIp.first).then((list) => {
+                this.dockerRegistries = Array.isArray(list) ? list : [];
+            });
+        }
         // 检查当前主机VIP状态
         this.checkVipStatus();
         // 获取所有主机列表（用于打开VIP选择弹框）
@@ -132,7 +138,7 @@ export class BatchCreateDialog extends CommonDialog<DockerBatchCreateParam, bool
                     const re = await this.$dialog(PullImageDialog).show({
                         hostIp: ip,
                         imageAddress: image_addr!,
-                        dockerRegistry: this.data.obj.docker_registry,
+                        dockerRegistry: isGatewayMode() ? undefined : this.data.obj.docker_registry,
                     });
                     if (re?.canceled) return;
                     if (re?.error) throw new Error(re.error);

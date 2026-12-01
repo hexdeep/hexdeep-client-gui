@@ -538,6 +538,16 @@ export function formatGatewayError(code: string, status?: number): string {
         INVALID_REQUEST_BODY: "请求体参数无效",
         UPLOAD_TOO_LARGE: "上传文件超出大小限制",
         UPLOAD_IN_PROGRESS: "当前设备已有上传任务正在进行",
+        IMAGE_NOT_IN_CATALOG: "该镜像不在官方镜像目录中",
+        IMAGE_CATALOG_UNREACHABLE: "官方镜像目录服务暂不可达",
+        INVALID_IMAGE_SOURCE: "镜像来源类型无效",
+        INVALID_IMAGE_URL: "自定义镜像仅支持合法的 HTTPS 地址",
+        INVALID_IMAGE_REPOSITORY: "自定义镜像的 repository:tag 格式无效",
+        TASK_NOT_FOUND: "拉取任务不存在或已过期",
+        TASK_NOT_CANCELLABLE: "当前任务状态不可取消",
+        NO_RELAY_NODES: "当前网关未配置可用的中继节点",
+        NO_HTTP_RELAY_NODES: "当前网关没有支持 HTTP 上传的在线中继节点",
+        RELAY_NODE_UNAVAILABLE: "所选中继节点当前不可用",
     };
     return map[code] || (status ? `${code} (HTTP ${status})` : code);
 }
