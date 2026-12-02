@@ -1121,9 +1121,162 @@ class DeviceApi extends ApiBase {
         return { promise, cancel: () => xhr.abort() };
     }
 
+    /**
+     * 网关模式通过 HTTP Relay 直连下载主机文件：
+     * 1. 复用/申请 POST /api/access/http-relay 会话（校验 ops 含 "host-file-read"）
+     * 2. GET {baseUrl}/host/file?path=<filePath>（Authorization: Bearer <relayToken>）
+     * 文件二进制流不经过控制面；若边缘网关版本过旧或未配置 HTTP 中继节点则返回 null 由调用方回退控制面。
+     */
+    private async fetchHostFileViaHttpRelay(hostIp: string, filePath: string): Promise<Response | null> {
+        if (this.isHttpRelayInFallback(hostIp)) {
+            return null;
+        }
+
+        let session: { baseUrl: string; token: string; expiresAt: number; ops: string[] };
+        try {
+            session = await this.getOrStartHttpRelay(hostIp);
+        } catch (err: any) {
+            const msg = String(err?.message || err || "");
+            if (
+                msg.includes("不支持") ||
+                msg.includes("中继节点") ||
+                msg.includes("GATEWAY_UNSUPPORTED") ||
+                msg.includes("NO_HTTP_RELAY_NODES") ||
+                msg.includes("NO_RELAY_NODES")
+            ) {
+                this.invalidateHttpRelay(hostIp, 60 * 1000);
+                return null;
+            }
+            throw err;
+        }
+
+        if (!session.ops.includes("host-file-read")) {
+            return null;
+        }
+
+        const requestOnce = (s: { baseUrl: string; token: string }) => {
+            const baseUrl = s.baseUrl.replace(/\/+$/, "");
+            const url = `${baseUrl}/host/file?path=${encodeURIComponent(filePath)}`;
+            return fetch(url, {
+                method: "GET",
+                headers: { Authorization: `Bearer ${s.token}` },
+            });
+        };
+
+        let refreshed = false;
+        const maxAttempts = 8;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            const res = await requestOnce(session);
+            const contentType = res.headers.get("Content-Type") || "";
+
+            if (res.status === 401 && !refreshed) {
+                refreshed = true;
+                session = await this.getOrStartHttpRelay(hostIp, true);
+                continue;
+            }
+
+            if (res.status === 503 && contentType.includes("application/json") && attempt + 1 < maxAttempts) {
+                const text = await res.text();
+                let errJson: any = null;
+                try {
+                    errJson = JSON.parse(text);
+                } catch {
+                    // ignore
+                }
+                if (errJson?.code === "GATEWAY_NOT_CONNECTED") {
+                    await new Promise((resolve) => setTimeout(resolve, 500));
+                    continue;
+                }
+                const code = typeof errJson?.code === "string" ? errJson.code : "";
+                throw new Error(
+                    code
+                        ? formatGatewayError(code, res.status)
+                        : (errJson?.message || errJson?.err || text || `下载失败 (HTTP ${res.status})`)
+                );
+            }
+
+            if (!res.ok || contentType.includes("application/json")) {
+                const text = await res.text();
+                let errMsg = `下载失败 (HTTP ${res.status})`;
+                try {
+                    const json = JSON.parse(text);
+                    if (typeof json?.code === "string") {
+                        errMsg = formatGatewayError(json.code, res.status);
+                        if (json.message) errMsg = `${errMsg}: ${json.message}`;
+                    } else if (json?.err) {
+                        errMsg = json.err;
+                    } else if (json?.message) {
+                        errMsg = json.message;
+                    }
+                } catch {
+                    if (text) errMsg = text;
+                }
+                throw new Error(errMsg);
+            }
+
+            return res;
+        }
+
+        throw new Error(formatGatewayError("GATEWAY_NOT_CONNECTED", 503));
+    }
+
+    public async downloadHostFileBlob(hostIp: string, filePath: string): Promise<Blob> {
+        if (isGatewayMode()) {
+            const relayRes = await this.fetchHostFileViaHttpRelay(hostIp, filePath);
+            if (relayRes) {
+                return relayRes.blob();
+            }
+            const result = await gatewayFetch(`host/download?path=${encodeURIComponent(filePath)}`, {}, hostIp);
+            const contentType = result.headers.get("Content-Type") ?? "";
+            if (!result.ok || contentType.includes("application/json")) {
+                const text = await result.text();
+                let errMsg = `下载失败 (HTTP ${result.status})`;
+                try {
+                    const json = JSON.parse(text);
+                    if (typeof json?.code === "string") errMsg = formatGatewayError(json.code, result.status);
+                    else if (json?.err) errMsg = json.err;
+                } catch {
+                    if (text) errMsg = text;
+                }
+                throw new Error(errMsg);
+            }
+            return result.blob();
+        }
+        const result = await fetch(makeVmApiUrl("host/download", hostIp) + `?path=${encodeURIComponent(filePath)}`);
+        const contentType = result.headers.get("Content-Type") ?? "";
+        if (!result.ok || contentType.includes("application/json")) {
+            const json = await result.json().catch(() => ({}));
+            throw new Error(json?.err ?? `下载失败 (HTTP ${result.status})`);
+        }
+        return result.blob();
+    }
+
     public async downloadHostFile(hostIp: string, filePath: string): Promise<void> {
         if (isGatewayMode()) {
             const fallback = filePath.substring(filePath.lastIndexOf("/") + 1) || "download";
+            const relayRes = await this.fetchHostFileViaHttpRelay(hostIp, filePath);
+            if (relayRes) {
+                let filename = fallback;
+                const cd = relayRes.headers.get("Content-Disposition") || "";
+                const match = /filename\*=UTF-8''([^;\n]+)|filename="?([^";\n]+)"?/i.exec(cd);
+                if (match) {
+                    try {
+                        filename = decodeURIComponent(match[1] || match[2] || fallback);
+                    } catch {
+                        filename = match[1] || match[2] || fallback;
+                    }
+                }
+                const blob = await relayRes.blob();
+                const objectUrl = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = objectUrl;
+                a.download = filename || "download";
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+                return;
+            }
             await gatewayDownloadFile(`host/download?path=${encodeURIComponent(filePath)}`, fallback, hostIp);
             return;
         }

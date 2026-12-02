@@ -2,7 +2,7 @@ import { deviceApi } from "@/api/device_api";
 import { HostInfo } from "@/api/device_define";
 import { makeHostVmApiUrl, makeVmApiUrl } from "@/common/common";
 import { Config } from "@/common/Config";
-import { gatewayFetch, isGatewayMode } from "@/common/gateway";
+import { isGatewayMode } from "@/common/gateway";
 import { ApiBase } from "./api_base";
 import { FeedbackPublicItem, FeedbackSubmitParam } from "./feedback_define";
 
@@ -99,13 +99,7 @@ class FeedbackApi extends ApiBase {
     }
 
     private async downloadGatewayLogFile(hostIp: string, path: string): Promise<Blob> {
-        const result = await gatewayFetch(`host/download?path=${encodeURIComponent(path)}`, {}, hostIp);
-        const contentType = result.headers.get("Content-Type") ?? "";
-        if (!result.ok || contentType.includes("application/json")) {
-            const json = await result.json();
-            throw new Error(json.err ?? json.code ?? "download failed");
-        }
-        return result.blob();
+        return await deviceApi.downloadHostFileBlob(hostIp, path);
     }
 
     private async downloadLocalLogFile(base: URL, path: string): Promise<Blob> {
