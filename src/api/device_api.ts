@@ -1240,30 +1240,260 @@ class DeviceApi extends ApiBase {
         }
     }
 
+    /**
+     * 通用网关流式文件上传：
+     * 1. GET /api/access/relay-nodes 获取在线且支持 HTTP 的中继节点并随机打乱
+     * 2. POST /api/access/file-uploads?relayId=<id> 创建一次性流式上传任务
+     * 3. PUT 原始文件到 uploadUrl（携带 Authorization: Bearer <token>）
+     * 4. 轮询 GET /api/access/file-uploads/<taskId> 直到 succeeded 并返回最终 task 对象
+     */
+    private uploadFileViaGateway(
+        ip: string,
+        file: File,
+        createBody: Record<string, any>,
+        options: {
+            createErrorLabel: string;
+            uploadErrorLabel: string;
+            failErrorLabel: string;
+            onProgress?: (percent: number, status?: string) => void;
+            onRawProgress?: (event: ProgressEvent) => void;
+        }
+    ): { promise: Promise<any>; cancel: () => void } {
+        let cancelled = false;
+        let activeXhr: XMLHttpRequest | null = null;
+        let pollTimer: any = null;
+        let activeTaskId = "";
+        let rejectOuter: (reason?: any) => void = () => {};
+
+        const run = async (): Promise<any> => {
+            const nodesRes = await gatewayFetch("access/relay-nodes", {}, ip);
+            const rawNodes = (await this.handleError(nodesRes)) as Array<{
+                id: number;
+                name?: string;
+                http?: boolean;
+                lastSeenAt?: string;
+            }>;
+            if (cancelled) throw "aborted";
+
+            const httpNodes = (Array.isArray(rawNodes) ? rawNodes : []).filter((n) => n && n.http && n.id > 0);
+            const now = Date.now();
+            const ONLINE_WINDOW_MS = 6 * 60 * 1000;
+            const onlineNodes = httpNodes.filter((n) => {
+                if (!n.lastSeenAt) return false;
+                const ts = Date.parse(n.lastSeenAt);
+                return Number.isFinite(ts) && now - ts < ONLINE_WINDOW_MS;
+            });
+            const candidates = onlineNodes.length > 0
+                ? [...onlineNodes]
+                : httpNodes.filter((n) => Boolean(n.lastSeenAt));
+            if (candidates.length === 0) {
+                throw new Error("没有可用的在线中继节点（支持 HTTP 上传）");
+            }
+            for (let i = candidates.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+            }
+
+            let uploadInfo: { taskId: string; uploadUrl: string; token: string } | null = null;
+            let lastErr: Error | null = null;
+            for (const node of candidates) {
+                if (cancelled) throw "aborted";
+                const createRes = await gatewayFetch(
+                    `access/file-uploads?relayId=${encodeURIComponent(String(node.id))}`,
+                    {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify(createBody),
+                    },
+                    ip
+                );
+                const text = await createRes.text();
+                let json: any;
+                try {
+                    json = JSON.parse(text);
+                } catch {
+                    throw new Error(`${options.createErrorLabel} (HTTP ${createRes.status})`);
+                }
+                if (createRes.ok && json?.code === "OK" && json.data?.taskId && json.data?.uploadUrl && json.data?.token) {
+                    uploadInfo = json.data;
+                    break;
+                }
+                const errCode = typeof json?.code === "string" ? json.code : "";
+                lastErr = new Error(
+                    errCode ? formatGatewayError(errCode, createRes.status) : `${options.createErrorLabel} (HTTP ${createRes.status})`
+                );
+                if (errCode !== "RELAY_NODE_UNAVAILABLE") {
+                    throw lastErr;
+                }
+            }
+            if (!uploadInfo) {
+                throw lastErr || new Error("没有可用的在线中继节点");
+            }
+
+            activeTaskId = uploadInfo.taskId;
+            if (cancelled) {
+                gatewayFetch(`access/file-uploads/${encodeURIComponent(activeTaskId)}`, { method: "DELETE" }, ip).catch(() => {});
+                throw "aborted";
+            }
+
+            options.onProgress?.(0, "uploading");
+            try {
+                await new Promise<void>((resolve, reject) => {
+                    const xhr = new XMLHttpRequest();
+                    activeXhr = xhr;
+                    xhr.open("PUT", uploadInfo!.uploadUrl, true);
+                    xhr.setRequestHeader("Authorization", `Bearer ${uploadInfo!.token}`);
+                    xhr.upload.onprogress = (event) => {
+                        options.onRawProgress?.(event);
+                        if (options.onProgress && event.lengthComputable) {
+                            options.onProgress(Math.round((event.loaded / event.total) * 100), "uploading");
+                        }
+                    };
+                    xhr.onload = () => {
+                        activeXhr = null;
+                        if (xhr.status >= 200 && xhr.status < 300) {
+                            resolve();
+                            return;
+                        }
+                        let msg = `${options.uploadErrorLabel} (HTTP ${xhr.status})`;
+                        try {
+                            const j = JSON.parse(xhr.responseText);
+                            if (j?.code) msg = formatGatewayError(String(j.code), xhr.status);
+                            else if (j?.message) msg = String(j.message);
+                        } catch {
+                            // ignore
+                        }
+                        reject(new Error(msg));
+                    };
+                    xhr.onerror = () => {
+                        activeXhr = null;
+                        reject(new Error("上传到中继节点时发生网络错误"));
+                    };
+                    xhr.onabort = () => {
+                        activeXhr = null;
+                        reject("aborted");
+                    };
+                    xhr.send(file);
+                });
+            } catch (err) {
+                if (!cancelled && activeTaskId) {
+                    gatewayFetch(`access/file-uploads/${encodeURIComponent(activeTaskId)}`, { method: "DELETE" }, ip).catch(() => {});
+                }
+                throw err;
+            }
+
+            options.onProgress?.(100, "processing");
+            while (!cancelled) {
+                const pollRes = await gatewayFetch(
+                    `access/file-uploads/${encodeURIComponent(activeTaskId)}`,
+                    {},
+                    ip
+                );
+                const task = await this.handleError(pollRes);
+                if (cancelled) throw "aborted";
+                if (task.state === "succeeded") {
+                    return task;
+                }
+                if (task.state === "failed" || task.state === "unknown") {
+                    throw new Error(task.error || options.failErrorLabel);
+                }
+                if (task.state === "cancelled") {
+                    throw "aborted";
+                }
+                await new Promise<void>((resolve) => {
+                    pollTimer = setTimeout(resolve, 1000);
+                });
+            }
+            throw "aborted";
+        };
+
+        const promise = new Promise<any>((resolve, reject) => {
+            rejectOuter = reject;
+            run()
+                .then(resolve)
+                .catch((err) => {
+                    if (cancelled || err === "aborted" || err?.name === "AbortError") reject("aborted");
+                    else reject(err);
+                });
+        });
+
+        const cancel = () => {
+            if (cancelled) return;
+            cancelled = true;
+            if (pollTimer) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+            }
+            if (activeXhr) {
+                activeXhr.abort();
+                activeXhr = null;
+            }
+            if (activeTaskId) {
+                gatewayFetch(`access/file-uploads/${encodeURIComponent(activeTaskId)}`, { method: "DELETE" }, ip).catch(() => {});
+            }
+            rejectOuter("aborted");
+        };
+
+        return { promise, cancel };
+    }
+
     public addStartup(
         ip: string,
         params: { name: string; file: File; command?: string; restartPolicy?: StartupRestartPolicy; start?: boolean },
         onProgress?: (percent: number) => void
     ): { promise: Promise<StartupInfo>; cancel: () => void } {
+        if (isGatewayMode()) {
+            const MAX_STARTUP_BYTES = 200 * 1024 * 1024;
+            if (params.file.size > MAX_STARTUP_BYTES) {
+                return {
+                    promise: Promise.reject(new Error("可执行文件不能超过 200MB")),
+                    cancel: () => {},
+                };
+            }
+            const body: Record<string, any> = {
+                kind: "startup_add",
+                fileName: params.file.name,
+                size: params.file.size,
+                name: params.name,
+            };
+            if (params.command) body.command = params.command;
+            if (params.restartPolicy) body.restartPolicy = params.restartPolicy;
+            if (params.start) body.start = true;
+
+            const upload = this.uploadFileViaGateway(ip, params.file, body, {
+                createErrorLabel: "创建启动项上传任务失败",
+                uploadErrorLabel: "启动项文件上传失败",
+                failErrorLabel: "添加启动项失败",
+                onProgress: (percent) => onProgress?.(percent),
+            });
+            const promise = upload.promise.then(async () => {
+                const list = await this.getStartups(ip).catch(() => [] as StartupInfo[]);
+                const matched = list.find((item) => item.name === params.name);
+                if (matched) return matched;
+                return {
+                    id: 0,
+                    name: params.name,
+                    filename: params.file.name,
+                    command: params.command ?? "",
+                    restart_policy: params.restartPolicy ?? "on_failure",
+                    auto_update_enabled: false,
+                    update_url: "",
+                    pid: 0,
+                    started_at: 0,
+                    created_at: new Date().toISOString(),
+                    running: Boolean(params.start),
+                    resolved_command: params.command || `./${params.file.name}`,
+                };
+            });
+            return { promise, cancel: upload.cancel };
+        }
+
         const formData = new FormData();
         formData.append("name", params.name);
         formData.append("file", params.file);
         formData.append("command", params.command ?? "");
         formData.append("restart_policy", params.restartPolicy ?? "");
         formData.append("start", params.start ? "1" : "0");
-
-        if (isGatewayMode()) {
-            return gatewayXhrUpload<StartupInfo>(
-                "host/startup/add",
-                formData,
-                (event) => {
-                    if (onProgress && event.lengthComputable) {
-                        onProgress(Math.round((event.loaded / event.total) * 100));
-                    }
-                },
-                ip
-            );
-        }
 
         const xhr = new XMLHttpRequest();
         const promise = new Promise<StartupInfo>((resolve, reject) => {
@@ -1296,9 +1526,32 @@ class DeviceApi extends ApiBase {
         onProgress?: (percent: number) => void
     ): { promise: Promise<void>; cancel: () => void } {
         if (isGatewayMode()) {
+            const MAX_STARTUP_BYTES = 200 * 1024 * 1024;
+            if (file.size > MAX_STARTUP_BYTES) {
+                return {
+                    promise: Promise.reject(new Error("可执行文件不能超过 200MB")),
+                    cancel: () => {},
+                };
+            }
+            const upload = this.uploadFileViaGateway(
+                ip,
+                file,
+                {
+                    kind: "startup_replace",
+                    fileName: file.name,
+                    size: file.size,
+                    startupId: id,
+                },
+                {
+                    createErrorLabel: "创建替换启动项任务失败",
+                    uploadErrorLabel: "启动项文件上传失败",
+                    failErrorLabel: "替换启动项文件失败",
+                    onProgress: (percent) => onProgress?.(percent),
+                }
+            );
             return {
-                promise: Promise.reject(new Error("云端网关暂不支持替换启动项文件")),
-                cancel: () => {},
+                promise: upload.promise.then(() => undefined),
+                cancel: upload.cancel,
             };
         }
         const xhr = new XMLHttpRequest();

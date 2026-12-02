@@ -6,6 +6,7 @@ import { i18n } from "@/i18n/i18n";
 import { HostInfo, StartupInfo, StartupRestartPolicy } from "@/api/device_define";
 import { Column, Row } from "@/lib/container";
 import { MyButton } from "@/lib/my_button";
+import { isGatewayMode } from "@/common/gateway";
 
 /** 列表自动刷新间隔：启动项进程可能自己退出（V1不做崩溃自动重启），要能看出来 */
 const REFRESH_INTERVAL = 3000;
@@ -78,7 +79,7 @@ export class StartupFormDialog extends CommonDialog<StartupFormData, boolean> {
             this.$message.error(this.$t("startup.fileRequired").toString());
             return;
         }
-        if (this.autoUpdateEnabled && !this.updateUrl.trim()) {
+        if (!isGatewayMode() && this.autoUpdateEnabled && !this.updateUrl.trim()) {
             this.$message.error(this.$t("startup.autoUpdateUrlRequired").toString());
             return;
         }
@@ -110,7 +111,9 @@ export class StartupFormDialog extends CommonDialog<StartupFormData, boolean> {
                 );
                 id = (await this.uploadTask.promise).id;
             }
-            await deviceApi.setStartupAutoUpdate(this.data.host.address, id, this.autoUpdateEnabled, this.updateUrl.trim());
+            if (!isGatewayMode()) {
+                await deviceApi.setStartupAutoUpdate(this.data.host.address, id, this.autoUpdateEnabled, this.updateUrl.trim());
+            }
             this.$message.success(this.$t("startup.saveSuccess").toString());
             await this.close(true);
         } catch (error) {
@@ -176,20 +179,22 @@ export class StartupFormDialog extends CommonDialog<StartupFormData, boolean> {
                         {this.$t("startup.restartPolicyTip")}
                     </div>
                 </el-form-item>
-                <el-form-item label={this.$t("startup.autoUpdate")}>
-                    <el-switch v-model={this.autoUpdateEnabled} disabled={this.submitting} />
-                    {this.autoUpdateEnabled && (
-                        <el-input
-                            v-model={this.updateUrl}
-                            disabled={this.submitting}
-                            placeholder={this.$t("startup.autoUpdateUrlPlaceholder")}
-                            style={{ marginTop: "8px" }}
-                        />
-                    )}
-                    <div style={{ fontSize: "12px", color: "#909399", lineHeight: "1.6" }}>
-                        {this.$t("startup.autoUpdateTip")}
-                    </div>
-                </el-form-item>
+                {!isGatewayMode() && (
+                    <el-form-item label={this.$t("startup.autoUpdate")}>
+                        <el-switch v-model={this.autoUpdateEnabled} disabled={this.submitting} />
+                        {this.autoUpdateEnabled && (
+                            <el-input
+                                v-model={this.updateUrl}
+                                disabled={this.submitting}
+                                placeholder={this.$t("startup.autoUpdateUrlPlaceholder")}
+                                style={{ marginTop: "8px" }}
+                            />
+                        )}
+                        <div style={{ fontSize: "12px", color: "#909399", lineHeight: "1.6" }}>
+                            {this.$t("startup.autoUpdateTip")}
+                        </div>
+                    </el-form-item>
+                )}
                 {this.submitting && !this.isEditMode && (
                     <el-form-item>
                         <el-progress percentage={this.uploadProgress} />
