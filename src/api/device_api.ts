@@ -9,6 +9,7 @@ import {
     gatewayXhrUpload,
     getGatewayConnections,
     isGatewayMode,
+    resolveGateway,
     updateGatewayMeta,
 } from "@/common/gateway";
 import axios, { AxiosProgressEvent } from "axios";
@@ -54,6 +55,79 @@ export class VipImageRestrictedError extends Error {
 }
 
 class DeviceApi extends ApiBase {
+    private httpRelayCache = new Map<
+        string,
+        {
+            session?: { baseUrl: string; token: string; expiresAt: number; ops: string[] };
+            inFlight?: Promise<{ baseUrl: string; token: string; expiresAt: number; ops: string[] }>;
+            fallbackUntil?: number;
+        }
+    >();
+
+    /**
+     * 获取并缓存当前网关连接的 HTTP Relay 会话：
+     * - 并发请求共享同一个 inFlight Promise（避免多台云机同时刷新截图时重复调 POST /access/http-relay）
+     * - 距过期时间不足 3 分钟时自动续期，保持边缘网关持续轮询
+     */
+    private async getOrStartHttpRelay(
+        ip: string,
+        forceRefresh: boolean = false
+    ): Promise<{ baseUrl: string; token: string; expiresAt: number; ops: string[] }> {
+        const conn = resolveGateway(ip);
+        const key = `${conn.serverBase}|${conn.token}`;
+        let entry = this.httpRelayCache.get(key);
+        if (!entry) {
+            entry = {};
+            this.httpRelayCache.set(key, entry);
+        }
+
+        const nowSec = Math.floor(Date.now() / 1000);
+        const RENEW_AHEAD_SEC = 180;
+        if (!forceRefresh && entry.session && entry.session.expiresAt - nowSec > RENEW_AHEAD_SEC) {
+            return entry.session;
+        }
+        if (forceRefresh) {
+            entry.session = undefined;
+        }
+        if (!entry.inFlight) {
+            entry.inFlight = this.startHttpRelay(ip)
+                .then((session) => {
+                    entry!.session = session;
+                    entry!.fallbackUntil = undefined;
+                    return session;
+                })
+                .finally(() => {
+                    entry!.inFlight = undefined;
+                });
+        }
+        return entry.inFlight;
+    }
+
+    private invalidateHttpRelay(ip: string, markFallbackMs?: number) {
+        try {
+            const conn = resolveGateway(ip);
+            const key = `${conn.serverBase}|${conn.token}`;
+            const entry = this.httpRelayCache.get(key) ?? {};
+            entry.session = undefined;
+            if (markFallbackMs && markFallbackMs > 0) {
+                entry.fallbackUntil = Date.now() + markFallbackMs;
+            }
+            this.httpRelayCache.set(key, entry);
+        } catch {
+            // ignore
+        }
+    }
+
+    private isHttpRelayInFallback(ip: string): boolean {
+        try {
+            const conn = resolveGateway(ip);
+            const entry = this.httpRelayCache.get(`${conn.serverBase}|${conn.token}`);
+            return Boolean(entry?.fallbackUntil && Date.now() < entry.fallbackUntil);
+        } catch {
+            return false;
+        }
+    }
+
     // ---- 代理相关 ----
 
     public async queryS5(hostIp: string, name: string, androidSdk?: string): Promise<S5setParam> {
@@ -354,8 +428,25 @@ class DeviceApi extends ApiBase {
 
     public async screenshot(ip: string, name: string, level: number = 1, androidSdk?: string): Promise<Blob> {
         if (isGatewayMode()) {
+            return this.screenshotViaGateway(ip, name, level);
+        }
+        const result = androidSdk
+            ? await fetch(makeMacvlanVmApiUrl("and_api/screenshots", androidSdk) + `?level=${level.toString()}`)
+            : await fetch(makeVmApiUrl("and_api/screenshots", ip, name, level.toString()));
+        return result.blob();
+    }
+
+    /**
+     * 网关模式获取云机截图：
+     * 优先调用 POST /api/access/http-relay 申请/复用中继会话，直连
+     * GET {baseUrl}/instances/{name}/screenshot?level={level}（Authorization: Bearer <relayToken>）。
+     * 若边缘网关版本过旧或未配置 HTTP 中继节点，短时间回退至控制面 and_api/screenshots 路由。
+     */
+    private async screenshotViaGateway(ip: string, name: string, level: number): Promise<Blob> {
+        const clampedLevel = Math.max(1, Math.min(3, Math.trunc(level) || 1));
+        const fallbackControlPlane = async (): Promise<Blob> => {
             const result = await gatewayFetch(
-                `and_api/screenshots/${encodeURIComponent(name)}/${level}`,
+                `and_api/screenshots/${encodeURIComponent(name)}/${clampedLevel}`,
                 {},
                 ip
             );
@@ -363,11 +454,77 @@ class DeviceApi extends ApiBase {
                 throw new Error(`screenshot failed: HTTP ${result.status}`);
             }
             return result.blob();
+        };
+
+        if (this.isHttpRelayInFallback(ip)) {
+            return fallbackControlPlane();
         }
-        const result = androidSdk
-            ? await fetch(makeMacvlanVmApiUrl("and_api/screenshots", androidSdk) + `?level=${level.toString()}`)
-            : await fetch(makeVmApiUrl("and_api/screenshots", ip, name, level.toString()));
-        return result.blob();
+
+        let session: { baseUrl: string; token: string; expiresAt: number; ops: string[] };
+        try {
+            session = await this.getOrStartHttpRelay(ip);
+        } catch (err: any) {
+            const msg = String(err?.message || err || "");
+            if (
+                msg.includes("不支持") ||
+                msg.includes("中继节点") ||
+                msg.includes("GATEWAY_UNSUPPORTED") ||
+                msg.includes("NO_HTTP_RELAY_NODES") ||
+                msg.includes("NO_RELAY_NODES")
+            ) {
+                this.invalidateHttpRelay(ip, 60 * 1000);
+                return fallbackControlPlane();
+            }
+            throw err;
+        }
+
+        if (!session.ops.includes("screenshot")) {
+            this.invalidateHttpRelay(ip, 60 * 1000);
+            return fallbackControlPlane();
+        }
+
+        const fetchFromRelay = async (s: { baseUrl: string; token: string }): Promise<Response> => {
+            const baseUrl = s.baseUrl.replace(/\/+$/, "");
+            const url = `${baseUrl}/instances/${encodeURIComponent(name)}/screenshot?level=${clampedLevel}`;
+            return fetch(url, {
+                method: "GET",
+                headers: { Authorization: `Bearer ${s.token}` },
+            });
+        };
+
+        let refreshed = false;
+        for (let attempt = 0; attempt < 4; attempt++) {
+            const res = await fetchFromRelay(session);
+            const contentType = res.headers.get("Content-Type") || "";
+
+            if (res.status === 401 && !refreshed) {
+                refreshed = true;
+                session = await this.getOrStartHttpRelay(ip, true);
+                continue;
+            }
+
+            if (res.status === 503 && contentType.includes("application/json") && attempt < 3) {
+                let errCode = "";
+                try {
+                    const j = await res.json();
+                    errCode = typeof j?.code === "string" ? j.code : "";
+                } catch {
+                    // ignore
+                }
+                if (errCode === "GATEWAY_NOT_CONNECTED") {
+                    await new Promise((resolve) => setTimeout(resolve, 500));
+                    continue;
+                }
+                throw new Error(errCode ? formatGatewayError(errCode, res.status) : `screenshot failed: HTTP ${res.status}`);
+            }
+
+            if (!res.ok || contentType.includes("application/json")) {
+                throw new Error(`screenshot failed: HTTP ${res.status}`);
+            }
+            return res.blob();
+        }
+
+        throw new Error("screenshot failed: relay gateway not connected");
     }
 
     public async getFilelist(ip: string, name: string, path: string, androidSdk?: string): Promise<FilelistInfo[]> {
