@@ -7,6 +7,7 @@ import { HostInfo, DockerImageUsageInfo, ImageInfo } from "@/api/device_define";
 import { Column, Row } from "@/lib/container";
 import { MyButton } from "@/lib/my_button";
 import { Tools } from "@/common/common";
+import { isGatewayMode } from "@/common/gateway";
 import s from "./manage_images_dialog.module.less";
 
 interface ImageTable {
@@ -57,6 +58,8 @@ export class AddImageDialog extends CommonDialog<AddImageDialogData, boolean> {
 
     private formatProgressStatus(status: string): string {
         const map: Record<string, string> = {
+            uploading: this.$t("vmDetail.uploadStatusUploading").toString(),
+            processing: this.$t("vmDetail.uploadStatusProcessing").toString(),
             downloading: this.$t("vmDetail.pullStatusDownloading").toString(),
             importing: this.$t("vmDetail.pullStatusImporting").toString(),
             inspecting: this.$t("vmDetail.loadStatusInspecting").toString(),
@@ -146,9 +149,9 @@ export class AddImageDialog extends CommonDialog<AddImageDialogData, boolean> {
                 // 事件会是 need_confirm + token，不会立即导入；确认后用 token 直接触发导入，不需要
                 // 重新上传文件。每段开始前都重新赋值 uploadTask，保证对话框中途关闭时 close() 里的
                 // uploadTask.cancel() 取消的是当前正在跑的那一段。
-                this.uploadTask = deviceApi.uploadImageFile(this.data.host.address, this.imageFile!, percent => {
+                this.uploadTask = deviceApi.uploadImageFile(this.data.host.address, this.imageFile!, (percent, status) => {
                     this.uploadProgress = Math.max(0, Math.min(100, percent));
-                    this.progressStatus = "";
+                    this.progressStatus = status || "";
                 });
                 const { token } = await this.uploadTask.promise;
 
@@ -162,6 +165,8 @@ export class AddImageDialog extends CommonDialog<AddImageDialogData, boolean> {
                 const result = await this.uploadTask.promise;
                 if (result.status === "need_confirm") {
                     if (await this.confirmOverwrite(result.conflicts)) {
+                        this.progressStatus = "loading";
+                        this.uploadProgress = 100;
                         await deviceApi.confirmLoadDockerImage(this.data.host.address, result.token);
                     } else {
                         await deviceApi.cancelLoadDockerImage(this.data.host.address, result.token);
@@ -245,7 +250,7 @@ export class AddImageDialog extends CommonDialog<AddImageDialogData, boolean> {
                     <el-form-item>
                         <el-progress
                             percentage={this.uploadProgress}
-                            class={this.progressStatus === "loading" ? s.indeterminate : undefined}
+                            class={this.progressStatus === "loading" || this.progressStatus === "processing" ? s.indeterminate : undefined}
                         />
                         {this.progressStatus && (
                             <div style={{ fontSize: "12px", color: "#909399" }}>{this.formatProgressStatus(this.progressStatus)}</div>
@@ -282,15 +287,21 @@ interface ExportImageDialogData {
 export class ExportImageDialog extends CommonDialog<ExportImageDialogData, boolean> {
     public override width: string = "420px";
     protected format: ExportImageFormat = "tar";
-    protected submitting: boolean = false;
+    protected phase: "idle" | "exporting" | "downloading" | "ready" = "idle";
     protected progress: number = 0;
     protected progressStatus: string = "";
+    protected downloadLoaded: number = 0;
+    protected downloadTotal: number = 0;
     protected exportTask: { promise: Promise<any>, cancel: () => void; } | null = null;
-    // 导出完成后的下载信息：SSE 完成的那一刻不在用户点击的调用栈里，直接 window.open 大概率被浏览器
-    // 弹窗拦截拦下且不一定有任何报错回调可感知，所以这里先尝试自动打开一次做兜底，同时把 token 拼出
-    // 的下载地址留着、对话框保持打开，footer 的主按钮切换成"下载"，让用户可以在真实的点击事件里再触发
-    // 一次（一定不会被拦截）。
+    protected downloadTask: { promise: Promise<any>, cancel: () => void; } | null = null;
+    // 导出完成后的下载信息：
+    // - 直连模式：SSE 完成的那一刻不在用户点击的调用栈里，直接 window.open 可能被浏览器弹窗拦截，
+    //   这里先尝试自动打开一次做兜底，同时保留下载地址，footer 主按钮切换成“下载文件”供手动触发。
+    // - 网关模式：SSE 拿到一次性 token 后，自动通过 POST /api/access/http-relay + 客户端直连中继节点
+    //   流式下载镜像归档到本地 Blob URL 并触发保存；footer 主按钮同样切换成“下载文件”可直接再次保存，
+    //   不会重复消耗一次性 token。
     protected downloadUrl: string | null = null;
+    protected downloadIsObjectUrl: boolean = false;
     protected downloadFilename: string | null = null;
 
     public override show(data: ExportImageDialogData) {
@@ -298,30 +309,62 @@ export class ExportImageDialog extends CommonDialog<ExportImageDialogData, boole
         return super.show(data);
     }
 
+    private revokeDownloadObjectUrl() {
+        if (this.downloadIsObjectUrl && this.downloadUrl) {
+            URL.revokeObjectURL(this.downloadUrl);
+            this.downloadUrl = null;
+            this.downloadIsObjectUrl = false;
+        }
+    }
+
+    public beforeDestroy() {
+        this.revokeDownloadObjectUrl();
+    }
+
     public override close(result?: boolean): Promise<boolean> {
         if (this.exportTask) this.exportTask.cancel();
+        if (this.downloadTask) this.downloadTask.cancel();
+        this.revokeDownloadObjectUrl();
         return super.close(result);
     }
 
+    private get submitting(): boolean {
+        return this.phase === "exporting" || this.phase === "downloading";
+    }
+
     private get ready(): boolean {
-        return this.downloadUrl !== null;
+        return this.phase === "ready" && this.downloadUrl !== null;
+    }
+
+    private triggerSaveObjectUrl(url: string, filename: string) {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename || "image.tar";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
     }
 
     protected override async onConfirm() {
         if (this.submitting) return;
         if (this.downloadUrl) {
-            // 已经导出完成：这次点击就是一次真实的用户手势，重新打开一次下载地址一定不会被拦截
-            window.open(this.downloadUrl, "_blank");
+            if (this.downloadIsObjectUrl) {
+                this.triggerSaveObjectUrl(this.downloadUrl, this.downloadFilename || "image.tar");
+            } else {
+                // 已经导出完成：这次点击就是一次真实的用户手势，重新打开一次下载地址一定不会被拦截
+                window.open(this.downloadUrl, "_blank");
+            }
             return;
         }
 
-        this.submitting = true;
+        this.phase = "exporting";
         this.progress = 0;
         this.progressStatus = "";
+        this.downloadLoaded = 0;
+        this.downloadTotal = 0;
         try {
             // tar 和 tar.gz 都走 SSE：docker save 本身没有原生进度，但后端会用镜像大小估算出真实的
-            // 百分比，界面等到真正打包/压缩完成拿到 token 后再触发下载，而不是一点确定就立刻打开一个
-            // 空白标签页干等 docker save 跑完。
+            // 百分比，界面等到真正打包/压缩完成拿到 token 后再触发下载。
             this.exportTask = deviceApi.exportImageArchiveSSE(
                 this.data.host.address,
                 this.data.image.id,
@@ -332,17 +375,58 @@ export class ExportImageDialog extends CommonDialog<ExportImageDialogData, boole
                 }
             );
             const { token, filename } = await this.exportTask.promise;
-            this.downloadUrl = deviceApi.exportImageArchiveDownloadUrl(this.data.host.address, token);
-            this.downloadFilename = filename;
-            window.open(this.downloadUrl, "_blank");
+            this.exportTask = null;
+
+            if (isGatewayMode()) {
+                this.phase = "downloading";
+                this.progress = 0;
+                this.downloadLoaded = 0;
+                this.downloadTotal = 0;
+                this.downloadFilename = filename;
+                this.downloadTask = deviceApi.downloadExportedImageArchiveViaRelay(
+                    this.data.host.address,
+                    token,
+                    filename,
+                    (loaded, total) => {
+                        this.downloadLoaded = loaded;
+                        this.downloadTotal = total;
+                        this.progress = total > 0 ? Math.max(0, Math.min(100, Math.round((loaded / total) * 100))) : 0;
+                    }
+                );
+                const { objectUrl, filename: resolvedFilename } = await this.downloadTask.promise;
+                this.downloadTask = null;
+                this.downloadUrl = objectUrl;
+                this.downloadIsObjectUrl = true;
+                this.downloadFilename = resolvedFilename;
+                this.phase = "ready";
+                this.triggerSaveObjectUrl(objectUrl, resolvedFilename);
+            } else {
+                this.downloadUrl = deviceApi.exportImageArchiveDownloadUrl(this.data.host.address, token);
+                this.downloadIsObjectUrl = false;
+                this.downloadFilename = filename;
+                this.phase = "ready";
+                window.open(this.downloadUrl, "_blank");
+            }
         } catch (error) {
+            this.phase = "idle";
             if (error !== "aborted") {
                 this.$alert(`${error}`, this.$t("error").toString(), { type: "error" });
             }
         } finally {
             this.exportTask = null;
-            this.submitting = false;
+            this.downloadTask = null;
         }
+    }
+
+    private formatDownloadingText(): string {
+        const base = this.$t("vmDetail.exportStatusDownloading").toString();
+        if (this.downloadTotal > 0) {
+            return `${base} (${Tools.getFileSize(this.downloadLoaded)} / ${Tools.getFileSize(this.downloadTotal)})`;
+        }
+        if (this.downloadLoaded > 0) {
+            return `${base} (${Tools.getFileSize(this.downloadLoaded)})`;
+        }
+        return `${base}...`;
     }
 
     protected renderDialog(): VNode {
@@ -358,8 +442,11 @@ export class ExportImageDialog extends CommonDialog<ExportImageDialogData, boole
                 {this.submitting && (
                     <el-form-item>
                         <el-progress percentage={this.progress} />
-                        {this.progressStatus && (
+                        {this.phase === "exporting" && this.progressStatus && (
                             <div style={{ fontSize: "12px", color: "#909399" }}>{this.$t("vmDetail.exportStatusExporting")}</div>
+                        )}
+                        {this.phase === "downloading" && (
+                            <div style={{ fontSize: "12px", color: "#909399" }}>{this.formatDownloadingText()}</div>
                         )}
                     </el-form-item>
                 )}
@@ -368,7 +455,11 @@ export class ExportImageDialog extends CommonDialog<ExportImageDialogData, boole
                         type="success"
                         closable={false}
                         title={this.$t("vmDetail.exportReadyTitle").toString()}
-                        description={this.$t("vmDetail.exportReadyDesc", [this.downloadFilename ?? ""]).toString()}
+                        description={
+                            this.downloadIsObjectUrl
+                                ? this.$t("vmDetail.exportRelayReadyDesc", [this.downloadFilename ?? ""]).toString()
+                                : this.$t("vmDetail.exportReadyDesc", [this.downloadFilename ?? ""]).toString()
+                        }
                     />
                 )}
             </el-form>

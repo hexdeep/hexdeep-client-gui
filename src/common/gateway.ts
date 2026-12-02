@@ -546,8 +546,13 @@ export function formatGatewayError(code: string, status?: number): string {
         TASK_NOT_FOUND: "拉取任务不存在或已过期",
         TASK_NOT_CANCELLABLE: "当前任务状态不可取消",
         NO_RELAY_NODES: "当前网关未配置可用的中继节点",
-        NO_HTTP_RELAY_NODES: "当前网关没有支持 HTTP 上传的在线中继节点",
+        NO_HTTP_RELAY_NODES: "当前网关没有支持 HTTP 转发的在线中继节点",
         RELAY_NODE_UNAVAILABLE: "所选中继节点当前不可用",
+        HOST_UNREACHABLE: "目标板卡不可达",
+        GATEWAY_NOT_CONNECTED: "边缘网关尚未连接到中继节点，请稍后重试",
+        RELAY_BUSY: "中继节点当前繁忙，请稍后重试",
+        GATEWAY_TIMEOUT: "等待边缘网关响应超时",
+        GATEWAY_ERROR: "边缘网关转发请求失败",
     };
     return map[code] || (status ? `${code} (HTTP ${status})` : code);
 }

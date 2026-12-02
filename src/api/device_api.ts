@@ -1633,20 +1633,17 @@ class DeviceApi extends ApiBase {
     public uploadImageFile(
         ip: string,
         file: File,
-        onProgress?: (percent: number) => void
+        onProgress?: (percent: number, status?: string) => void
     ): { promise: Promise<{ token: string }>; cancel: () => void } {
         if (isGatewayMode()) {
-            return {
-                promise: Promise.reject(new Error("云端网关暂不支持该镜像导入接口")),
-                cancel: () => {},
-            };
+            return this.uploadImageFileViaGateway(ip, file, onProgress);
         }
         const xhr = new XMLHttpRequest();
         const promise = new Promise<any>((resolve, reject) => {
             xhr.open("POST", makeVmApiUrl("image_api/upload", ip), true);
             xhr.upload.onprogress = (event) => {
                 if (onProgress && event.lengthComputable) {
-                    onProgress(Math.round((event.loaded / event.total) * 100));
+                    onProgress(Math.round((event.loaded / event.total) * 100), "uploading");
                 }
             };
             xhr.onload = () => {
@@ -1667,6 +1664,218 @@ class DeviceApi extends ApiBase {
         return { promise, cancel: () => xhr.abort() };
     }
 
+    /**
+     * 网关模式上传本地镜像归档：
+     * 1. GET /api/access/relay-nodes 获取在线且支持 HTTP 的中继节点并随机挑选
+     * 2. POST /api/access/file-uploads?relayId=<id>（kind="image_upload"）创建流式上传任务
+     * 3. PUT 原始镜像包到 uploadUrl（携带 Authorization: Bearer <token>）
+     * 4. 轮询 GET /api/access/file-uploads/<taskId> 直到 succeeded，取出 data.result.token
+     */
+    private uploadImageFileViaGateway(
+        ip: string,
+        file: File,
+        onProgress?: (percent: number, status?: string) => void
+    ): { promise: Promise<{ token: string }>; cancel: () => void } {
+        let cancelled = false;
+        let activeXhr: XMLHttpRequest | null = null;
+        let pollTimer: any = null;
+        let activeTaskId = "";
+        let rejectOuter: (reason?: any) => void = () => {};
+
+        const isValidArchiveName = (name: string) => {
+            const lower = name.toLowerCase();
+            return [".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz"].some(
+                (ext) => lower.endsWith(ext) && lower.length > ext.length
+            );
+        };
+
+        const run = async (): Promise<{ token: string }> => {
+            if (!isValidArchiveName(file.name)) {
+                throw new Error("镜像归档仅支持 .tar / .tar.gz / .tgz / .tar.xz / .txz 格式");
+            }
+
+            // 1. 查询在线且支持 HTTP 的中继节点并随机打乱
+            const nodesRes = await gatewayFetch("access/relay-nodes", {}, ip);
+            const rawNodes = (await this.handleError(nodesRes)) as Array<{
+                id: number;
+                name?: string;
+                http?: boolean;
+                lastSeenAt?: string;
+            }>;
+            if (cancelled) throw "aborted";
+
+            const httpNodes = (Array.isArray(rawNodes) ? rawNodes : []).filter((n) => n && n.http && n.id > 0);
+            const now = Date.now();
+            const ONLINE_WINDOW_MS = 6 * 60 * 1000;
+            const onlineNodes = httpNodes.filter((n) => {
+                if (!n.lastSeenAt) return false;
+                const ts = Date.parse(n.lastSeenAt);
+                return Number.isFinite(ts) && now - ts < ONLINE_WINDOW_MS;
+            });
+            const candidates = onlineNodes.length > 0
+                ? [...onlineNodes]
+                : httpNodes.filter((n) => Boolean(n.lastSeenAt));
+            if (candidates.length === 0) {
+                throw new Error("没有可用的在线中继节点（支持 HTTP 上传）");
+            }
+            for (let i = candidates.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [candidates[i], candidates[j]] = [candidates[j], candidates[i]];
+            }
+
+            // 2. 创建 image_upload 任务（若选中节点刚离线则尝试下一个候选节点）
+            let uploadInfo: { taskId: string; uploadUrl: string; token: string } | null = null;
+            let lastErr: Error | null = null;
+            for (const node of candidates) {
+                if (cancelled) throw "aborted";
+                const createRes = await gatewayFetch(
+                    `access/file-uploads?relayId=${encodeURIComponent(String(node.id))}`,
+                    {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            kind: "image_upload",
+                            fileName: file.name,
+                            size: file.size,
+                        }),
+                    },
+                    ip
+                );
+                const text = await createRes.text();
+                let json: any;
+                try {
+                    json = JSON.parse(text);
+                } catch {
+                    throw new Error(`创建镜像上传任务失败 (HTTP ${createRes.status})`);
+                }
+                if (createRes.ok && json?.code === "OK" && json.data?.taskId && json.data?.uploadUrl && json.data?.token) {
+                    uploadInfo = json.data;
+                    break;
+                }
+                const errCode = typeof json?.code === "string" ? json.code : "";
+                lastErr = new Error(
+                    errCode ? formatGatewayError(errCode, createRes.status) : `创建镜像上传任务失败 (HTTP ${createRes.status})`
+                );
+                if (errCode !== "RELAY_NODE_UNAVAILABLE") {
+                    throw lastErr;
+                }
+            }
+            if (!uploadInfo) {
+                throw lastErr || new Error("没有可用的在线中继节点");
+            }
+
+            activeTaskId = uploadInfo.taskId;
+            if (cancelled) {
+                gatewayFetch(`access/file-uploads/${encodeURIComponent(activeTaskId)}`, { method: "DELETE" }, ip).catch(() => {});
+                throw "aborted";
+            }
+
+            // 3. 通过 PUT 流式上传原始镜像包到中继节点 uploadUrl
+            onProgress?.(0, "uploading");
+            try {
+                await new Promise<void>((resolve, reject) => {
+                    const xhr = new XMLHttpRequest();
+                    activeXhr = xhr;
+                    xhr.open("PUT", uploadInfo!.uploadUrl, true);
+                    xhr.setRequestHeader("Authorization", `Bearer ${uploadInfo!.token}`);
+                    xhr.upload.onprogress = (event) => {
+                        if (onProgress && event.lengthComputable) {
+                            onProgress(Math.round((event.loaded / event.total) * 100), "uploading");
+                        }
+                    };
+                    xhr.onload = () => {
+                        activeXhr = null;
+                        if (xhr.status >= 200 && xhr.status < 300) {
+                            resolve();
+                            return;
+                        }
+                        let msg = `镜像上传失败 (HTTP ${xhr.status})`;
+                        try {
+                            const j = JSON.parse(xhr.responseText);
+                            if (j?.code) msg = formatGatewayError(String(j.code), xhr.status);
+                            else if (j?.message) msg = String(j.message);
+                        } catch {
+                            // ignore
+                        }
+                        reject(new Error(msg));
+                    };
+                    xhr.onerror = () => {
+                        activeXhr = null;
+                        reject(new Error("上传到中继节点时发生网络错误"));
+                    };
+                    xhr.onabort = () => {
+                        activeXhr = null;
+                        reject("aborted");
+                    };
+                    xhr.send(file);
+                });
+            } catch (err) {
+                if (!cancelled && activeTaskId) {
+                    gatewayFetch(`access/file-uploads/${encodeURIComponent(activeTaskId)}`, { method: "DELETE" }, ip).catch(() => {});
+                }
+                throw err;
+            }
+
+            // 4. 轮询板卡落盘结果并取出 super_sdk 返回的暂存 token
+            onProgress?.(100, "processing");
+            while (!cancelled) {
+                const pollRes = await gatewayFetch(
+                    `access/file-uploads/${encodeURIComponent(activeTaskId)}`,
+                    {},
+                    ip
+                );
+                const task = await this.handleError(pollRes);
+                if (cancelled) throw "aborted";
+                if (task.state === "succeeded") {
+                    const stageToken = task.result?.token ? String(task.result.token) : "";
+                    if (!stageToken) {
+                        throw new Error("镜像上传完成，但未返回暂存 token");
+                    }
+                    return { token: stageToken };
+                }
+                if (task.state === "failed" || task.state === "unknown") {
+                    throw new Error(task.error || "镜像上传失败");
+                }
+                if (task.state === "cancelled") {
+                    throw "aborted";
+                }
+                await new Promise<void>((resolve) => {
+                    pollTimer = setTimeout(resolve, 1000);
+                });
+            }
+            throw "aborted";
+        };
+
+        const promise = new Promise<{ token: string }>((resolve, reject) => {
+            rejectOuter = reject;
+            run()
+                .then(resolve)
+                .catch((err) => {
+                    if (cancelled || err === "aborted" || err?.name === "AbortError") reject("aborted");
+                    else reject(err);
+                });
+        });
+
+        const cancel = () => {
+            if (cancelled) return;
+            cancelled = true;
+            if (pollTimer) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+            }
+            if (activeXhr) {
+                activeXhr.abort();
+                activeXhr = null;
+            }
+            if (activeTaskId) {
+                gatewayFetch(`access/file-uploads/${encodeURIComponent(activeTaskId)}`, { method: "DELETE" }, ip).catch(() => {});
+            }
+            rejectOuter("aborted");
+        };
+
+        return { promise, cancel };
+    }
+
     public loadImageSSE(
         ip: string,
         token: string,
@@ -1677,9 +1886,65 @@ class DeviceApi extends ApiBase {
         cancel: () => void;
     } {
         if (isGatewayMode()) {
+            const params = new URLSearchParams({ token });
+            if (repository) params.set("repository", repository);
+            const path = `image_api/load_sse?${params.toString()}`;
+            let settled = false;
+            let rejectFn: (reason?: any) => void = () => {};
+            let unsubscribe: () => void = () => {};
+
+            const promise = new Promise<any>((resolve, reject) => {
+                rejectFn = reject;
+                unsubscribe = gatewaySubscribeSSE(
+                    path,
+                    (rawData) => {
+                        if (settled) return;
+                        let msg: any;
+                        try {
+                            msg = JSON.parse(rawData);
+                        } catch {
+                            return;
+                        }
+                        if (msg.code === 3) {
+                            if (onProgress && msg.data) onProgress(msg.data.percent, msg.data.status);
+                            return;
+                        }
+                        settled = true;
+                        unsubscribe();
+                        if (msg.code === 200) {
+                            resolve(msg.data);
+                        } else if (typeof msg.code === "string") {
+                            reject(new Error(formatGatewayError(msg.code)));
+                        } else {
+                            reject(new Error(msg.err || "导入失败"));
+                        }
+                    },
+                    {
+                        hostKey: ip,
+                        onError: (err) => {
+                            if (settled) return;
+                            settled = true;
+                            unsubscribe();
+                            reject(err instanceof Error ? err : new Error(String(err || "与后端的连接中断")));
+                        },
+                        onStatusChange: (connected) => {
+                            if (!connected && !settled) {
+                                settled = true;
+                                unsubscribe();
+                                reject(new Error("与后端的连接中断"));
+                            }
+                        },
+                    }
+                );
+            });
             return {
-                promise: Promise.reject(new Error("云端网关暂不支持 load_sse 接口")),
-                cancel: () => {},
+                promise,
+                cancel: () => {
+                    if (settled) return;
+                    settled = true;
+                    unsubscribe();
+                    rejectFn("aborted");
+                },
             };
         }
         const url = new URL(makeVmApiUrl("image_api/load_sse", ip).toString());
@@ -1732,11 +1997,66 @@ class DeviceApi extends ApiBase {
         onProgress?: (percent: number, status: string) => void
     ): { promise: Promise<{ token: string; filename: string }>; cancel: () => void } {
         if (isGatewayMode()) {
+            const path = `image_api/export_archive_sse?image_name=${encodeURIComponent(imageName)}&format=${encodeURIComponent(format)}`;
+            let settled = false;
+            let rejectFn: (reason?: any) => void = () => {};
+            let unsubscribe: () => void = () => {};
+
+            const promise = new Promise<{ token: string; filename: string }>((resolve, reject) => {
+                rejectFn = reject;
+                unsubscribe = gatewaySubscribeSSE(
+                    path,
+                    (rawData) => {
+                        if (settled) return;
+                        let msg: any;
+                        try {
+                            msg = JSON.parse(rawData);
+                        } catch {
+                            return;
+                        }
+                        if (msg.code === 3) {
+                            if (onProgress && msg.data) onProgress(msg.data.percent, msg.data.status);
+                            return;
+                        }
+                        settled = true;
+                        unsubscribe();
+                        if (msg.code === 200 && msg.data?.token) {
+                            resolve(msg.data);
+                        } else if (typeof msg.code === "string") {
+                            reject(new Error(formatGatewayError(msg.code)));
+                        } else {
+                            reject(new Error(msg.err || "导出失败"));
+                        }
+                    },
+                    {
+                        hostKey: ip,
+                        onError: (err) => {
+                            if (settled) return;
+                            settled = true;
+                            unsubscribe();
+                            reject(err instanceof Error ? err : new Error(String(err || "与后端的连接中断")));
+                        },
+                        onStatusChange: (connected) => {
+                            if (!connected && !settled) {
+                                settled = true;
+                                unsubscribe();
+                                reject(new Error("与后端的连接中断"));
+                            }
+                        },
+                    }
+                );
+            });
             return {
-                promise: Promise.reject(new Error("云端网关暂不支持导出镜像归档")),
-                cancel: () => {},
+                promise,
+                cancel: () => {
+                    if (settled) return;
+                    settled = true;
+                    unsubscribe();
+                    rejectFn("aborted");
+                },
             };
         }
+
         const url = new URL(makeVmApiUrl("image_api/export_archive_sse", ip).toString());
         url.searchParams.set("image_name", imageName);
         url.searchParams.set("format", format);
@@ -1780,6 +2100,189 @@ class DeviceApi extends ApiBase {
         };
     }
 
+    /**
+     * 网关模式申请 HTTP Relay 直连会话：
+     * POST /api/access/http-relay -> { baseUrl, token, expiresAt, ops }
+     */
+    public async startHttpRelay(
+        ip: string,
+        signal?: AbortSignal
+    ): Promise<{ baseUrl: string; token: string; expiresAt: number; ops: string[] }> {
+        const res = await gatewayFetch("access/http-relay", { method: "POST", signal }, ip);
+        const text = await res.text();
+        let json: any;
+        try {
+            json = JSON.parse(text);
+        } catch {
+            throw new Error(`申请中继会话失败 (HTTP ${res.status})`);
+        }
+        if (res.ok && json?.code === "OK" && json.data?.baseUrl && json.data?.token) {
+            return {
+                baseUrl: String(json.data.baseUrl),
+                token: String(json.data.token),
+                expiresAt: Number(json.data.expiresAt || 0),
+                ops: Array.isArray(json.data.ops) ? json.data.ops : [],
+            };
+        }
+        const errCode = typeof json?.code === "string" ? json.code : "";
+        throw new Error(
+            errCode ? formatGatewayError(errCode, res.status) : (json?.err || `申请中继会话失败 (HTTP ${res.status})`)
+        );
+    }
+
+    /**
+     * 网关模式通过 HTTP Relay 直连下载已导出的镜像归档：
+     * 1. POST /api/access/http-relay 申请会话并确认 ops 包含 "image-export"
+     * 2. GET {baseUrl}/images/export_archive_download?token=<exportToken>（携带 Authorization: Bearer <relayToken>）
+     */
+    public downloadExportedImageArchiveViaRelay(
+        ip: string,
+        exportToken: string,
+        fallbackFilename: string,
+        onProgress?: (loaded: number, total: number) => void
+    ): { promise: Promise<{ objectUrl: string; filename: string }>; cancel: () => void } {
+        const controller = new AbortController();
+        let cancelled = false;
+
+        const waitWithAbort = (ms: number) =>
+            new Promise<void>((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    controller.signal.removeEventListener("abort", onAbort);
+                    resolve();
+                }, ms);
+                const onAbort = () => {
+                    clearTimeout(timer);
+                    reject("aborted");
+                };
+                controller.signal.addEventListener("abort", onAbort, { once: true });
+            });
+
+        const run = async (): Promise<{ objectUrl: string; filename: string }> => {
+            const session = await this.startHttpRelay(ip, controller.signal);
+            if (cancelled) throw "aborted";
+
+            if (!session.ops.includes("image-export")) {
+                throw new Error("当前边缘网关版本暂不支持通过中继节点导出镜像（缺少 image-export 能力）");
+            }
+
+            const baseUrl = session.baseUrl.replace(/\/+$/, "");
+            const downloadUrl = `${baseUrl}/images/export_archive_download?token=${encodeURIComponent(exportToken)}`;
+
+            // 边缘网关收到 CONNECT_HTTP_RELAY 后会异步建立到中继节点的长轮询；
+            // 若首次请求时轮询尚未连上，中继会返回 503 GATEWAY_NOT_CONNECTED（一次性 exportToken 未被消费），
+            // 短暂退避重试即可。
+            let res: Response | null = null;
+            const maxAttempts = 8;
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                if (cancelled) throw "aborted";
+                res = await fetch(downloadUrl, {
+                    method: "GET",
+                    headers: { Authorization: `Bearer ${session.token}` },
+                    signal: controller.signal,
+                });
+                const ct = res.headers.get("Content-Type") || "";
+                if (res.status === 503 && ct.includes("application/json") && attempt + 1 < maxAttempts) {
+                    const text = await res.text();
+                    let errJson: any = null;
+                    try {
+                        errJson = JSON.parse(text);
+                    } catch {
+                        // ignore
+                    }
+                    if (errJson?.code === "GATEWAY_NOT_CONNECTED") {
+                        await waitWithAbort(500);
+                        continue;
+                    }
+                    const code = typeof errJson?.code === "string" ? errJson.code : "";
+                    throw new Error(
+                        code ? formatGatewayError(code, res.status) : (errJson?.message || errJson?.err || text || `下载失败 (HTTP ${res.status})`)
+                    );
+                }
+                break;
+            }
+
+            if (!res) {
+                throw new Error("无法连接到中继节点下载镜像");
+            }
+
+            const contentType = res.headers.get("Content-Type") || "";
+            if (!res.ok || contentType.includes("application/json")) {
+                const text = await res.text();
+                let errMsg = `下载镜像失败 (HTTP ${res.status})`;
+                try {
+                    const json = JSON.parse(text);
+                    if (typeof json?.code === "string") {
+                        errMsg = formatGatewayError(json.code, res.status);
+                        if (json.message) errMsg = `${errMsg}: ${json.message}`;
+                    } else if (json?.err) {
+                        errMsg = json.err;
+                    } else if (json?.message) {
+                        errMsg = json.message;
+                    }
+                } catch {
+                    if (text) errMsg = text;
+                }
+                throw new Error(errMsg);
+            }
+
+            let filename = fallbackFilename || "image.tar";
+            const cd = res.headers.get("Content-Disposition") || "";
+            const match = /filename\*=UTF-8''([^;\n]+)|filename="?([^";\n]+)"?/i.exec(cd);
+            if (match) {
+                try {
+                    filename = decodeURIComponent(match[1] || match[2] || filename);
+                } catch {
+                    filename = match[1] || match[2] || filename;
+                }
+            }
+
+            const total = Number(res.headers.get("Content-Length") || 0) || 0;
+            let blob: Blob;
+            if (res.body) {
+                const reader = res.body.getReader();
+                const chunks: BlobPart[] = [];
+                let loaded = 0;
+                onProgress?.(0, total);
+                while (true) {
+                    if (cancelled) {
+                        await reader.cancel().catch(() => {});
+                        throw "aborted";
+                    }
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    if (value && value.byteLength > 0) {
+                        chunks.push(value);
+                        loaded += value.byteLength;
+                        onProgress?.(loaded, total);
+                    }
+                }
+                blob = new Blob(chunks, { type: contentType || "application/octet-stream" });
+            } else {
+                blob = await res.blob();
+                onProgress?.(blob.size, total || blob.size);
+            }
+
+            if (cancelled) throw "aborted";
+            const objectUrl = URL.createObjectURL(blob);
+            return { objectUrl, filename };
+        };
+
+        const promise = run().catch((err) => {
+            if (cancelled || err === "aborted" || err?.name === "AbortError") {
+                throw "aborted";
+            }
+            throw err;
+        });
+
+        return {
+            promise,
+            cancel: () => {
+                cancelled = true;
+                controller.abort();
+            },
+        };
+    }
+
     public exportImageArchiveDownloadUrl(ip: string, token: string): string {
         if (isGatewayMode()) return "";
         const url = makeVmApiUrl("image_api/export_archive_download", ip);
@@ -1788,22 +2291,26 @@ class DeviceApi extends ApiBase {
     }
 
     public async confirmLoadDockerImage(ip: string, token: string): Promise<void> {
-        if (isGatewayMode()) throw new Error("云端网关暂不支持 load_confirm 接口");
-        const result = await fetch(makeVmApiUrl("image_api/load_confirm", ip), {
+        const init: RequestInit = {
             method: "POST",
             body: qs.stringify({ token }),
             headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        });
+        };
+        const result = isGatewayMode()
+            ? await gatewayFetch("image_api/load_confirm", init, ip)
+            : await fetch(makeVmApiUrl("image_api/load_confirm", ip), init);
         await this.handleError(result);
     }
 
     public async cancelLoadDockerImage(ip: string, token: string): Promise<void> {
-        if (isGatewayMode()) throw new Error("云端网关暂不支持 load_confirm 接口");
-        const result = await fetch(makeVmApiUrl("image_api/load_confirm", ip), {
+        const init: RequestInit = {
             method: "POST",
             body: qs.stringify({ token, cancel: "true" }),
             headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        });
+        };
+        const result = isGatewayMode()
+            ? await gatewayFetch("image_api/load_confirm", init, ip)
+            : await fetch(makeVmApiUrl("image_api/load_confirm", ip), init);
         await this.handleError(result);
     }
 }
