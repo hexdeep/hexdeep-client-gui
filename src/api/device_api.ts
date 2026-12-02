@@ -1872,15 +1872,15 @@ class DeviceApi extends ApiBase {
     }
 
     public async deleteDockerImages(ip: string, ids: string[]): Promise<Record<string, string>> {
-        if (isGatewayMode()) {
-            throw new Error("云端网关暂不支持按 ID 删除镜像，请使用清理未使用镜像");
-        }
-        const result = await fetch(makeVmApiUrl("image_api/remove", ip), {
+        const init: RequestInit = {
             method: "POST",
             body: qs.stringify({ ids }, { arrayFormat: "repeat" }),
             headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        });
-        return await this.handleError(result);
+        };
+        const result = isGatewayMode()
+            ? await gatewayFetch("image_api/remove", init, ip)
+            : await fetch(makeVmApiUrl("image_api/remove", ip), init);
+        return (await this.handleError(result)) ?? {};
     }
 
     public uploadImageFile(
