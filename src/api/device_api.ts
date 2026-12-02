@@ -542,20 +542,150 @@ class DeviceApi extends ApiBase {
         return await this.handleError(result);
     }
 
+    /**
+     * 网关模式通过 HTTP Relay 直连下载云机文件：
+     * 1. 复用/申请 POST /api/access/http-relay 会话（校验 ops 含 "instance-file-read"）
+     * 2. GET {baseUrl}/instances/{name}/file?path=<filePath>（Authorization: Bearer <relayToken>）
+     * 文件二进制流不经过控制面；若边缘网关版本过旧或未配置 HTTP 中继节点则返回 null 由调用方回退控制面。
+     */
+    private async fetchInstanceFileViaHttpRelay(ip: string, name: string, filePath: string): Promise<Response | null> {
+        if (this.isHttpRelayInFallback(ip)) {
+            return null;
+        }
+
+        let session: { baseUrl: string; token: string; expiresAt: number; ops: string[] };
+        try {
+            session = await this.getOrStartHttpRelay(ip);
+        } catch (err: any) {
+            const msg = String(err?.message || err || "");
+            if (
+                msg.includes("不支持") ||
+                msg.includes("中继节点") ||
+                msg.includes("GATEWAY_UNSUPPORTED") ||
+                msg.includes("NO_HTTP_RELAY_NODES") ||
+                msg.includes("NO_RELAY_NODES")
+            ) {
+                this.invalidateHttpRelay(ip, 60 * 1000);
+                return null;
+            }
+            throw err;
+        }
+
+        if (!session.ops.includes("instance-file-read")) {
+            return null;
+        }
+
+        const requestOnce = (s: { baseUrl: string; token: string }) => {
+            const baseUrl = s.baseUrl.replace(/\/+$/, "");
+            const url = `${baseUrl}/instances/${encodeURIComponent(name)}/file?path=${encodeURIComponent(filePath)}`;
+            return fetch(url, {
+                method: "GET",
+                headers: { Authorization: `Bearer ${s.token}` },
+            });
+        };
+
+        let refreshed = false;
+        const maxAttempts = 8;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            const res = await requestOnce(session);
+            const contentType = res.headers.get("Content-Type") || "";
+
+            if (res.status === 401 && !refreshed) {
+                refreshed = true;
+                session = await this.getOrStartHttpRelay(ip, true);
+                continue;
+            }
+
+            if (res.status === 503 && contentType.includes("application/json") && attempt + 1 < maxAttempts) {
+                const text = await res.text();
+                let errJson: any = null;
+                try {
+                    errJson = JSON.parse(text);
+                } catch {
+                    // ignore
+                }
+                if (errJson?.code === "GATEWAY_NOT_CONNECTED") {
+                    await new Promise((resolve) => setTimeout(resolve, 500));
+                    continue;
+                }
+                const code = typeof errJson?.code === "string" ? errJson.code : "";
+                throw new Error(
+                    code
+                        ? formatGatewayError(code, res.status)
+                        : (errJson?.message || errJson?.err || text || `下载失败 (HTTP ${res.status})`)
+                );
+            }
+
+            if (!res.ok || contentType.includes("application/json")) {
+                const text = await res.text();
+                let errMsg = res.status === 400
+                    ? "文件路径无效（通过中继仅支持下载 /sdcard 等共享存储目录下的文件）"
+                    : `下载失败 (HTTP ${res.status})`;
+                try {
+                    const json = JSON.parse(text);
+                    if (typeof json?.code === "string") {
+                        errMsg = formatGatewayError(json.code, res.status);
+                        if (json.message) errMsg = `${errMsg}: ${json.message}`;
+                    } else if (json?.err) {
+                        errMsg = json.err;
+                    } else if (json?.message) {
+                        errMsg = json.message;
+                    }
+                } catch {
+                    if (text && res.status !== 400) errMsg = text;
+                }
+                throw new Error(errMsg);
+            }
+
+            return res;
+        }
+
+        throw new Error(formatGatewayError("GATEWAY_NOT_CONNECTED", 503));
+    }
+
     public async download(ip: string, name: string, path: string, localPath: string = ""): Promise<Blob> {
-        const result = isGatewayMode()
-            ? await gatewayFetch(
-                  `and_api/down_file/${encodeURIComponent(name)}?path=${encodeURIComponent(path)}`,
-                  {},
-                  ip
-              )
-            : await fetch(makeVmApiUrl("and_api/down_file", ip, name) + `?path=${path}&local=${localPath}`);
+        if (isGatewayMode()) {
+            const relayRes = await this.fetchInstanceFileViaHttpRelay(ip, name, path);
+            if (relayRes) {
+                return relayRes.blob();
+            }
+            const fallbackRes = await gatewayFetch(
+                `and_api/down_file/${encodeURIComponent(name)}?path=${encodeURIComponent(path)}`,
+                {},
+                ip
+            );
+            return fallbackRes.blob();
+        }
+        const result = await fetch(makeVmApiUrl("and_api/down_file", ip, name) + `?path=${path}&local=${localPath}`);
         return result.blob();
     }
 
     public async downloadContainerFile(ip: string, name: string, filePath: string, androidSdk?: string): Promise<void> {
         const fallback = filePath.substring(filePath.lastIndexOf("/") + 1) || "download";
         if (isGatewayMode()) {
+            const relayRes = await this.fetchInstanceFileViaHttpRelay(ip, name, filePath);
+            if (relayRes) {
+                let filename = fallback;
+                const cd = relayRes.headers.get("Content-Disposition") || "";
+                const match = /filename\*=UTF-8''([^;\n]+)|filename="?([^";\n]+)"?/i.exec(cd);
+                if (match) {
+                    try {
+                        filename = decodeURIComponent(match[1] || match[2] || fallback);
+                    } catch {
+                        filename = match[1] || match[2] || fallback;
+                    }
+                }
+                const blob = await relayRes.blob();
+                const objectUrl = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = objectUrl;
+                a.download = filename || "download";
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+                return;
+            }
             await gatewayDownloadFile(
                 `and_api/down_file/${encodeURIComponent(name)}?path=${encodeURIComponent(filePath)}`,
                 fallback,
@@ -574,15 +704,72 @@ class DeviceApi extends ApiBase {
         document.body.removeChild(a);
     }
 
+    private resolveInstanceUploadDir(remotePath: string, fileName: string): string {
+        const normalized = (remotePath || "/sdcard").replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
+        if (fileName && normalized.endsWith(`/${fileName}`)) {
+            const dir = normalized.slice(0, normalized.length - fileName.length - 1);
+            return dir || "/";
+        }
+        return normalized;
+    }
+
+    /**
+     * 网关模式上传云机文件 / 安装 APK：
+     * - .apk 文件自动走 kind="instance_apk"（不传 path，由边缘网关流式安装）
+     * - 其他文件走 kind="instance_file"（传目标共享存储目录 path，由边缘网关流式写入）
+     */
+    private async uploadInstanceFileViaGateway(
+        ip: string,
+        instanceName: string,
+        remotePath: string,
+        file: File,
+        onProgress?: (progressEvent: AxiosProgressEvent) => void
+    ): Promise<void> {
+        const isApk = file.name.toLowerCase().endsWith(".apk");
+        const createBody: Record<string, any> = isApk
+            ? {
+                  kind: "instance_apk",
+                  instanceName,
+                  fileName: file.name,
+                  size: file.size,
+              }
+            : {
+                  kind: "instance_file",
+                  instanceName,
+                  path: this.resolveInstanceUploadDir(remotePath, file.name),
+                  fileName: file.name,
+                  size: file.size,
+              };
+
+        await this.uploadFileViaGateway(ip, file, createBody, {
+            createErrorLabel: isApk ? "创建 APK 安装上传任务失败" : "创建云机文件上传任务失败",
+            uploadErrorLabel: "云机文件上传失败",
+            failErrorLabel: isApk ? "APK 安装失败" : "云机文件写入失败",
+            onRawProgress: onProgress
+                ? (event) => {
+                      const total = event.lengthComputable && event.total > 0 ? event.total : file.size || 0;
+                      onProgress({
+                          loaded: event.loaded,
+                          total,
+                          bytes: event.loaded,
+                          lengthComputable: event.lengthComputable,
+                          progress: total > 0 ? Math.min(1, event.loaded / total) : 0,
+                          upload: true,
+                          event,
+                      });
+                  }
+                : undefined,
+        }).promise;
+    }
+
     public async upload(ip: string, name: string, remotePath: string, file: File, macvlan?: boolean, androidSdk?: string) {
+        if (isGatewayMode()) {
+            await this.uploadInstanceFileViaGateway(ip, name, remotePath, file);
+            return "ok";
+        }
         const formData = new FormData();
         formData.append("file", file);
         formData.append("path", remotePath);
-        if (isGatewayMode()) {
-            formData.append("names", name);
-            const result = await gatewayFetch("and_api/upload_file", { method: "POST", body: formData }, ip);
-            return await this.handleError(result);
-        }
         if (macvlan && androidSdk) {
             const result = await fetch(makeMacvlanVmApiUrl("and_api/upload_file", androidSdk), {
                 method: "POST",
@@ -617,21 +804,28 @@ class DeviceApi extends ApiBase {
         progress: (progressEvent: AxiosProgressEvent) => void,
         androidSdk?: string
     ) {
+        if (isGatewayMode()) {
+            const targets = names
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+            if (targets.length === 0) {
+                throw new Error("目标云机名称不能为空");
+            }
+            for (const targetName of targets) {
+                await this.uploadInstanceFileViaGateway(ip, targetName, remotePath, file, progress);
+            }
+            return {
+                data: { code: 200, err: "", data: "ok" },
+                status: 200,
+                statusText: "OK",
+                headers: {},
+                config: {} as any,
+            };
+        }
         const formData = new FormData();
         formData.append("file", file);
         formData.append("path", remotePath);
-        if (isGatewayMode()) {
-            formData.append("names", names);
-            return await gatewayAxios(
-                "and_api/upload_file",
-                {
-                    method: "POST",
-                    data: formData,
-                    onUploadProgress: (progressEvent) => progress(progressEvent),
-                },
-                ip
-            );
-        }
         if (androidSdk) {
             return await axios({
                 url: makeMacvlanVmApiUrl("and_api/upload_file", androidSdk).toString(),

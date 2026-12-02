@@ -7,6 +7,7 @@ import { DeviceInfo } from "@/api/device_define";
 import { MyButton } from "@/lib/my_button";
 import { Tool } from "@/common/Tools";
 import { getSuffixName } from '@/common/common';
+import { isGatewayMode } from '@/common/gateway';
 import s from './upload_file.module.less';
 import { copyFileSync } from "node:fs";
 
@@ -69,44 +70,52 @@ export class UploadFileDialog extends CommonDialog<DeviceInfo[], boolean> {
             // 读取原始文件
             const fileRaw = this.fileList.first.raw;
 
-            const uploadTasks: Promise<any>[] = [];
+            const runForDevice = async (ip: string, dev: DeviceInfo) => {
+                const label = `${ip}(${dev.index}-${getSuffixName(dev.name)})`;
+                const pInit = this.progresses[label];
+                if (pInit) pInit.starttm = Date.now();
+                try {
+                    const res = await deviceApi.uploadToDockerRaw(
+                        ip,
+                        dev.name,
+                        `${this.item.path || "/sdcard"}/${fileRaw.name}`,
+                        fileRaw,
+                        (progressEvent) => {
+                            const p = this.progresses[label];
+                            if (p) {
+                                p.progress = Math.round((progressEvent.progress || 0) * 100);
+                                const elapsedSec = Math.max(0.001, (Date.now() - p.starttm) / 1000);
+                                p.bytesPerSecond = progressEvent.loaded / elapsedSec;
+                                this.progresses = { ...this.progresses };
+                            }
+                        },
+                        dev.android_sdk
+                    );
 
-            for (const ip of Object.keys(this.ips)) {
-                for (const dev of this.ips[ip]) {
-                    const label = `${ip}(${dev.index}-${getSuffixName(dev.name)})`;
-                    const task = (async () => {
-                        try {
-                            const res = await deviceApi.uploadToDockerRaw(
-                                ip,
-                                dev.name,
-                                `${this.item.path || "/sdcard"}/${fileRaw.name}`,
-                                fileRaw,
-                                (progressEvent) => {
-                                    const p = this.progresses[label];
-                                    if (p) {
-                                        p.progress = Math.round((progressEvent.progress || 0) * 100);
-                                        p.bytesPerSecond = progressEvent.loaded / ((Date.now() - p.starttm) / 1000);
-                                        this.progresses = { ...this.progresses };
-                                    }
-                                },
-                                dev.android_sdk
-                            );
-
-                            console.log(res.data);
-                            this.responses[label] = res.data;
-                            this.responses = { ...this.responses };
-                            return res;
-                        } catch (err) {
-                            this.responses[label] = { code: 1, err: err || "upload fail" };
-                        }
-                    })();
-
-                    uploadTasks.push(task);
+                    console.log(res.data);
+                    this.responses[label] = res.data;
+                    this.responses = { ...this.responses };
+                    return res;
+                } catch (err: any) {
+                    this.responses[label] = { code: 1, err: err?.message || String(err || "upload fail") };
+                    this.responses = { ...this.responses };
                 }
-            }
+            };
 
-            // 并行执行所有上传
-            const results = await Promise.all(uploadTasks);
+            // 网关模式中继上传接口同一主机同时仅允许一个在途上传任务，
+            // 因此不同主机并行、同主机下多台云机按顺序串行执行，避免触发 UPLOAD_IN_PROGRESS。
+            const hostTasks: Promise<any>[] = Object.keys(this.ips).map(async (ip) => {
+                if (isGatewayMode()) {
+                    const hostResults: any[] = [];
+                    for (const dev of this.ips[ip]) {
+                        hostResults.push(await runForDevice(ip, dev));
+                    }
+                    return hostResults;
+                }
+                return Promise.all(this.ips[ip].map((dev) => runForDevice(ip, dev)));
+            });
+
+            const results = await Promise.all(hostTasks);
             console.log("上传结果：", results);
 
             this.close(true);

@@ -536,6 +536,7 @@ export function formatGatewayError(code: string, status?: number): string {
         GATEWAY_UNSUPPORTED: "当前边缘网关版本暂不支持该操作",
         INVALID_REQUEST: "请求参数无效",
         INVALID_REQUEST_BODY: "请求体参数无效",
+        INVALID_INSTANCE_PATH: "目标路径无效，仅支持上传到 /sdcard 等共享存储目录",
         UPLOAD_TOO_LARGE: "上传文件超出大小限制",
         UPLOAD_IN_PROGRESS: "当前设备已有上传任务正在进行",
         IMAGE_NOT_IN_CATALOG: "该镜像不在官方镜像目录中",
